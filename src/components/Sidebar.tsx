@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
@@ -6,6 +6,7 @@ import {
   Folder,
   FolderInput,
   FolderOpen,
+  Loader2,
   MessageSquare,
   Plus,
   RefreshCw,
@@ -59,18 +60,49 @@ function FileTreeItem({
   onAttachFile: (path: string) => void;
   onDeleteFile: (path: string) => Promise<void>;
 }) {
-  const [open, setOpen] = useState(depth < 2);
+  const [open, setOpen] = useState(false);
+  const [localChildren, setLocalChildren] = useState<WorkspaceFileNode[] | undefined>(
+    node.children
+  );
+  const [loadingChildren, setLoadingChildren] = useState(false);
+
+  useEffect(() => {
+    setLocalChildren(node.children);
+  }, [node.children]);
+
+  const handleToggleFolder = async () => {
+    const nextOpen = !open;
+    setOpen(nextOpen);
+    if (nextOpen && localChildren === undefined && !loadingChildren) {
+      setLoadingChildren(true);
+      try {
+        const res = await fetch(`/api/workspace/tree?dir=${encodeURIComponent(node.path)}`);
+        if (res.ok) {
+          const data = (await res.json()) as { tree?: WorkspaceFileNode[] };
+          setLocalChildren(data.tree ?? []);
+        } else {
+          setLocalChildren([]);
+        }
+      } catch {
+        setLocalChildren([]);
+      } finally {
+        setLoadingChildren(false);
+      }
+    }
+  };
 
   if (node.type === 'directory') {
     return (
       <div>
         <button
           type="button"
-          onClick={() => setOpen((v) => !v)}
+          onClick={() => void handleToggleFolder()}
           style={{ paddingLeft: `${depth * 12 + 8}px` }}
           className="w-full flex items-center gap-1.5 pr-2 py-1.5 text-xs text-slate-700 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-800/70 rounded-md transition-colors text-left"
         >
-          {open ? (
+          {loadingChildren ? (
+            <Loader2 className="w-3.5 h-3.5 text-slate-400 animate-spin shrink-0" />
+          ) : open ? (
             <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
           ) : (
             <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
@@ -82,9 +114,9 @@ function FileTreeItem({
           )}
           <span className="truncate font-medium">{node.name}</span>
         </button>
-        {open && node.children && (
+        {open && localChildren && localChildren.length > 0 && (
           <div>
-            {node.children.map((child) => (
+            {localChildren.map((child) => (
               <FileTreeItem
                 key={child.path}
                 node={child}
@@ -368,7 +400,7 @@ export function Sidebar({
           </form>
         )}
 
-        <div className="flex-1 overflow-y-auto space-y-0.5 pr-0.5">
+        <div key={workspaceRoot} className="flex-1 overflow-y-auto space-y-0.5 pr-0.5">
           {fileTree.length === 0 ? (
             <div className="px-2 py-4 text-xs text-slate-500 dark:text-slate-400 text-center">
               工作区暂无文件

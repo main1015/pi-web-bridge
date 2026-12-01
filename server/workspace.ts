@@ -261,13 +261,8 @@ test('clamp restricts bounds', () => {
   );
 }
 
-export function buildWorkspaceTree(
-  dir = WORKSPACE_ROOT,
-  baseRel = '',
-  depth = 0,
-  counter = { count: 0 }
-): WorkspaceFileNode[] {
-  if (depth > 6 || counter.count > 1500 || !fs.existsSync(dir)) return [];
+function readDirNodes(dir: string, baseRel: string): WorkspaceFileNode[] {
+  if (!fs.existsSync(dir)) return [];
 
   let entries: fs.Dirent[];
   try {
@@ -276,42 +271,111 @@ export function buildWorkspaceTree(
     return [];
   }
 
-  const sorted = entries.sort((a, b) => {
-    if (a.isDirectory() && !b.isDirectory()) return -1;
-    if (!a.isDirectory() && b.isDirectory()) return 1;
-    return a.name.localeCompare(b.name);
-  });
+  const dirs: WorkspaceFileNode[] = [];
+  const files: WorkspaceFileNode[] = [];
 
-  const nodes: WorkspaceFileNode[] = [];
-  for (const entry of sorted) {
-    if (counter.count > 1500) break;
+  for (const entry of entries) {
     if (IGNORED_DIRS.has(entry.name)) continue;
     const relPath = baseRel ? `${baseRel}/${entry.name}` : entry.name;
     const fullPath = path.join(dir, entry.name);
-    counter.count++;
 
-    if (entry.isDirectory()) {
-      nodes.push({
+    let isDir = entry.isDirectory();
+    let isFile = entry.isFile();
+    let size: number | undefined;
+
+    if (entry.isSymbolicLink()) {
+      try {
+        const stat = fs.statSync(fullPath);
+        isDir = stat.isDirectory();
+        isFile = stat.isFile();
+        size = stat.size;
+      } catch {
+        continue;
+      }
+    }
+
+    if (isDir) {
+      dirs.push({
         name: entry.name,
         path: relPath,
         type: 'directory',
-        children: buildWorkspaceTree(fullPath, relPath, depth + 1, counter),
       });
-    } else if (entry.isFile()) {
+    } else if (isFile) {
       try {
-        const stat = fs.statSync(fullPath);
-        nodes.push({
+        if (size === undefined) {
+          size = fs.statSync(fullPath).size;
+        }
+        files.push({
           name: entry.name,
           path: relPath,
           type: 'file',
-          size: stat.size,
+          size,
         });
       } catch {
         // skip unreadable entry
       }
     }
   }
-  return nodes;
+
+  dirs.sort((a, b) => a.name.localeCompare(b.name));
+  files.sort((a, b) => a.name.localeCompare(b.name));
+  return [...dirs, ...files];
+}
+
+export function buildWorkspaceTree(
+  dir = WORKSPACE_ROOT,
+  baseRel = '',
+  maxDepth = 4,
+  maxNodes = 2000
+): WorkspaceFileNode[] {
+  const rootNodes = readDirNodes(dir, baseRel);
+  let totalNodes = rootNodes.length;
+
+  const queue: Array<{ node: WorkspaceFileNode; fullPath: string; depth: number }> = [];
+  for (const node of rootNodes) {
+    if (node.type === 'directory' && maxDepth > 0) {
+      queue.push({
+        node,
+        fullPath: path.join(dir, node.name),
+        depth: 1,
+      });
+    }
+  }
+
+  let head = 0;
+  while (head < queue.length && totalNodes < maxNodes) {
+    const { node, fullPath, depth } = queue[head++];
+    const children = readDirNodes(fullPath, node.path);
+    node.children = children;
+    totalNodes += children.length;
+
+    if (depth < maxDepth && totalNodes < maxNodes) {
+      for (const child of children) {
+        if (child.type === 'directory') {
+          queue.push({
+            node: child,
+            fullPath: path.join(fullPath, child.name),
+            depth: depth + 1,
+          });
+        }
+      }
+    }
+  }
+
+  return rootNodes;
+}
+
+export function listWorkspaceSubtree(relPath: string): WorkspaceFileNode[] {
+  const fullTarget = resolveSafePath(relPath);
+  if (!fs.existsSync(fullTarget)) {
+    throw new Error(`Directory not found: ${relPath}`);
+  }
+  const stat = fs.statSync(fullTarget);
+  if (!stat.isDirectory()) {
+    return [];
+  }
+  const cleanRel = relPath.replace(/^\/+|\/+$/g, '');
+  return buildWorkspaceTree(fullTarget, cleanRel === '.' ? '' : cleanRel, 2, 500);
 }
 
 export function flattenWorkspaceFiles(nodes: WorkspaceFileNode[]): string[] {

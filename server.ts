@@ -13,6 +13,7 @@ import {
   expandUserPath,
   flattenWorkspaceFiles,
   isDefaultWorkspace,
+  listWorkspaceSubtree,
   readWorkspaceFile,
   resolveSafePath,
   runWorkspaceBash,
@@ -114,8 +115,14 @@ ensureWorkspaceSeeded('node-ts', false, Boolean(cliArgs.workspace));
 const activeRuns = new Map<string, AbortController>();
 
 // --- Workspace APIs ---
-app.get('/api/workspace/tree', (_req, res) => {
+app.get('/api/workspace/tree', (req, res) => {
   try {
+    const dir = typeof req.query.dir === 'string' ? req.query.dir.trim() : '';
+    if (dir && dir !== '.') {
+      const tree = listWorkspaceSubtree(dir);
+      res.json({ tree });
+      return;
+    }
     const tree = buildWorkspaceTree();
     const files = flattenWorkspaceFiles(tree);
     res.json({
