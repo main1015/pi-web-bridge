@@ -124,3 +124,17 @@ export interface ShellHistoryEntry {
 }
 
 export type WorkspaceTemplate = 'node-ts' | 'python' | 'empty';
+
+export interface WorkspaceBrowseEntry {
+  name: string;
+  path: string;
+}
+
+export interface WorkspaceBrowseResult {
+  currentDir: string;
+  parentDir: string | null;
+  homeDir: string;
+  defaultWorkspaceRoot: string;
+  isDefaultWorkspace: boolean;
+  entries: WorkspaceBrowseEntry[];
+}

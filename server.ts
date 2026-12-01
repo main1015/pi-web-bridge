@@ -7,9 +7,12 @@ import { detectEnginesStatus, runAgentStream, testEngineConnection } from './ser
 import { deleteSession, getSession, listSessions, saveSession } from './server/sessions.ts';
 import {
   WORKSPACE_ROOT,
+  browseLocalDirectories,
   buildWorkspaceTree,
   ensureWorkspaceSeeded,
+  expandUserPath,
   flattenWorkspaceFiles,
+  isDefaultWorkspace,
   readWorkspaceFile,
   resolveSafePath,
   runWorkspaceBash,
@@ -115,9 +118,69 @@ app.get('/api/workspace/tree', (_req, res) => {
   try {
     const tree = buildWorkspaceTree();
     const files = flattenWorkspaceFiles(tree);
-    res.json({ tree, files });
+    res.json({
+      workspaceRoot: WORKSPACE_ROOT,
+      isDefaultWorkspace: isDefaultWorkspace(),
+      tree,
+      files,
+    });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to read workspace tree' });
+  }
+});
+
+app.get('/api/workspace/browse', (req, res) => {
+  try {
+    const dir = typeof req.query.dir === 'string' ? req.query.dir : undefined;
+    const result = browseLocalDirectories(dir);
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : '无法浏览该目录' });
+  }
+});
+
+app.post('/api/workspace/select', (req, res) => {
+  try {
+    const { path: rawPath, createIfMissing } = req.body as {
+      path?: string;
+      createIfMissing?: boolean;
+    };
+    if (!rawPath || !rawPath.trim()) {
+      res.status(400).json({ error: '请提供有效的本地目录路径。' });
+      return;
+    }
+    const expanded = expandUserPath(rawPath);
+    const resolved = path.isAbsolute(expanded)
+      ? path.resolve(expanded)
+      : path.resolve(process.cwd(), expanded);
+
+    if (!fs.existsSync(resolved)) {
+      if (createIfMissing) {
+        fs.mkdirSync(resolved, { recursive: true });
+      } else {
+        res.status(404).json({ error: `目录不存在：${resolved}` });
+        return;
+      }
+    }
+    const stat = fs.statSync(resolved);
+    if (!stat.isDirectory()) {
+      res.status(400).json({ error: `路径不是文件夹：${resolved}` });
+      return;
+    }
+
+    setWorkspaceRoot(resolved);
+    console.log(`[workspace] switched to ${WORKSPACE_ROOT}`);
+    const tree = buildWorkspaceTree();
+    const files = flattenWorkspaceFiles(tree);
+    res.json({
+      ok: true,
+      workspaceRoot: WORKSPACE_ROOT,
+      isDefaultWorkspace: isDefaultWorkspace(),
+      tree,
+      files,
+    });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : '切换工作区目录失败' });
   }
 });
 
@@ -194,11 +257,23 @@ app.delete('/api/workspace/file', (req, res) => {
 
 app.post('/api/workspace/reset', (req, res) => {
   try {
+    if (!isDefaultWorkspace()) {
+      res.status(400).json({
+        error: '当前为本地自定义目录，已禁止模板重置以防止误删您的本地文件。如需试用模板请先切回默认沙盒。',
+      });
+      return;
+    }
     const { template } = req.body as { template?: WorkspaceTemplate };
     ensureWorkspaceSeeded(template ?? 'node-ts', true);
     const tree = buildWorkspaceTree();
     const files = flattenWorkspaceFiles(tree);
-    res.json({ ok: true, tree, files });
+    res.json({
+      ok: true,
+      workspaceRoot: WORKSPACE_ROOT,
+      isDefaultWorkspace: true,
+      tree,
+      files,
+    });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to reset workspace' });
   }

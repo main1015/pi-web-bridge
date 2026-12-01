@@ -4,6 +4,7 @@ import {
   ChevronRight,
   FileCode2,
   Folder,
+  FolderInput,
   FolderOpen,
   MessageSquare,
   Plus,
@@ -20,6 +21,9 @@ interface SidebarProps {
   onSelectSession: (id: string) => void;
   onNewSession: () => void;
   onDeleteSession: (id: string) => void;
+  workspaceRoot: string;
+  isDefaultWorkspace: boolean;
+  onOpenDirectoryPicker: () => void;
   fileTree: WorkspaceFileNode[];
   activeFilePath: string | null;
   onOpenFile: (path: string) => void;
@@ -163,6 +167,9 @@ export function Sidebar({
   onSelectSession,
   onNewSession,
   onDeleteSession,
+  workspaceRoot,
+  isDefaultWorkspace,
+  onOpenDirectoryPicker,
   fileTree,
   activeFilePath,
   onOpenFile,
@@ -257,6 +264,14 @@ export function Sidebar({
           <div className="flex items-center gap-1">
             <button
               type="button"
+              title="选择本地目录"
+              onClick={onOpenDirectoryPicker}
+              className="p-1 rounded text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors"
+            >
+              <FolderInput className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
               title="新建文件"
               onClick={() => setCreatingType((v) => (v ? null : 'file'))}
               className="p-1 rounded text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors"
@@ -271,18 +286,38 @@ export function Sidebar({
             >
               <RefreshCw className="w-3.5 h-3.5" />
             </button>
-            <button
-              type="button"
-              title="切换示例模板"
-              onClick={() => setShowTemplates((v) => !v)}
-              className="p-1 rounded text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-            </button>
+            {isDefaultWorkspace && (
+              <button
+                type="button"
+                title="切换示例模板"
+                onClick={() => setShowTemplates((v) => !v)}
+                className="p-1 rounded text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
         </div>
 
-        {showTemplates && (
+        {/* Active Local Directory Selector Bar */}
+        <button
+          type="button"
+          onClick={onOpenDirectoryPicker}
+          title={workspaceRoot ? `当前工作区：${workspaceRoot}（点击切换本地目录）` : '选择本地目录'}
+          className="mb-2 w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-md border border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-slate-950/70 hover:border-slate-300 dark:hover:border-slate-700 text-left transition-colors"
+        >
+          <span className="flex items-center gap-1.5 min-w-0">
+            <FolderOpen className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+            <span className="font-mono text-[11px] text-slate-700 dark:text-slate-300 truncate">
+              {workspaceRoot ? workspaceRoot.split(/[\\/]/).filter(Boolean).pop() || workspaceRoot : '选择目录'}
+            </span>
+          </span>
+          <span className="text-[11px] text-slate-500 dark:text-slate-400 shrink-0">
+            切换
+          </span>
+        </button>
+
+        {showTemplates && isDefaultWorkspace && (
           <div className="mb-2 p-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs space-y-1">
             <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1">
               重置工作区模板：

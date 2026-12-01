@@ -11,6 +11,7 @@ import {
   Plus,
   Sun,
 } from 'lucide-react';
+import { DirectoryPickerModal } from './components/DirectoryPickerModal';
 import { InspectorPanel, type InspectorTab } from './components/InspectorPanel';
 import { MarkdownRenderer } from './components/MarkdownRenderer';
 import { PromptComposer } from './components/PromptComposer';
@@ -228,6 +229,22 @@ export default function App() {
     createEmptySession(loadSavedModelSettings())
   );
 
+  const [workspaceRoot, setWorkspaceRoot] = useState('');
+  const [isDefaultWorkspace, setIsDefaultWorkspace] = useState(true);
+  const [showDirPicker, setShowDirPicker] = useState(false);
+  const [recentWorkspaces, setRecentWorkspaces] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('pi_recent_workspaces');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed.filter((s) => typeof s === 'string');
+      }
+    } catch {
+      // ignore
+    }
+    return [];
+  });
+
   const [fileTree, setFileTree] = useState<WorkspaceFileNode[]>([]);
   const [workspaceFiles, setWorkspaceFiles] = useState<string[]>([]);
   const [activeFilePath, setActiveFilePath] = useState<string | null>(null);
@@ -322,9 +339,17 @@ export default function App() {
         const res = await fetch('/api/workspace/tree');
         if (res.ok) {
           const data = (await res.json()) as {
+            workspaceRoot?: string;
+            isDefaultWorkspace?: boolean;
             tree: WorkspaceFileNode[];
             files: string[];
           };
+          if (data.workspaceRoot) {
+            setWorkspaceRoot(data.workspaceRoot);
+          }
+          if (typeof data.isDefaultWorkspace === 'boolean') {
+            setIsDefaultWorkspace(data.isDefaultWorkspace);
+          }
           setFileTree(data.tree || []);
           setWorkspaceFiles(data.files || []);
           const target = keepOpenPath ?? activeFilePath;
@@ -749,17 +774,81 @@ export default function App() {
 
   const handleResetWorkspace = useCallback(
     async (template: WorkspaceTemplate) => {
-      await fetch('/api/workspace/reset', {
+      const res = await fetch('/api/workspace/reset', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ template }),
       });
+      if (!res.ok) {
+        const errData = (await res.json()) as { error?: string };
+        setErrorBanner(errData.error || '无法重置当前工作区');
+        return;
+      }
       setActiveFilePath(null);
       setActiveFileContent('');
       setActiveFileMeta(null);
-      await refreshWorkspaceTree();
+      await refreshWorkspaceTree(null);
     },
     [refreshWorkspaceTree]
+  );
+
+  const handleSelectWorkspace = useCallback(
+    async (dirPath: string): Promise<string | null> => {
+      try {
+        const res = await fetch('/api/workspace/select', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path: dirPath }),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          workspaceRoot?: string;
+          isDefaultWorkspace?: boolean;
+          tree?: WorkspaceFileNode[];
+          files?: string[];
+          error?: string;
+        };
+        if (!res.ok || !data.ok) {
+          return data.error || '切换本地目录失败';
+        }
+
+        const nextRoot = data.workspaceRoot || dirPath;
+        const nextFiles = data.files || [];
+        setWorkspaceRoot(nextRoot);
+        setIsDefaultWorkspace(Boolean(data.isDefaultWorkspace));
+        setFileTree(data.tree || []);
+        setWorkspaceFiles(nextFiles);
+        setAttachedFiles([]);
+        setActiveFilePath(null);
+        setActiveFileContent('');
+        setActiveFileMeta(null);
+        setErrorBanner(null);
+
+        setRecentWorkspaces((prev) => {
+          const updated = [nextRoot, ...prev.filter((p) => p !== nextRoot)].slice(0, 8);
+          try {
+            localStorage.setItem('pi_recent_workspaces', JSON.stringify(updated));
+          } catch {
+            // ignore
+          }
+          return updated;
+        });
+
+        if (nextFiles.length > 0) {
+          const preferred =
+            nextFiles.find((f) => f === 'README.md') ||
+            nextFiles.find((f) => f === 'package.json') ||
+            nextFiles[0];
+          if (preferred) {
+            await openFile(preferred, false);
+          }
+        }
+        return null;
+      } catch (err) {
+        return err instanceof Error ? err.message : '网络请求失败';
+      }
+    },
+    [openFile]
   );
 
   const handleRunShell = useCallback(
@@ -919,6 +1008,9 @@ export default function App() {
             onSelectSession={handleSelectSession}
             onNewSession={handleNewSession}
             onDeleteSession={handleDeleteSession}
+            workspaceRoot={workspaceRoot}
+            isDefaultWorkspace={isDefaultWorkspace}
+            onOpenDirectoryPicker={() => setShowDirPicker(true)}
             fileTree={fileTree}
             activeFilePath={activeFilePath}
             onOpenFile={(p) => openFile(p, true)}
@@ -1151,6 +1243,14 @@ export default function App() {
           />
         )}
       </div>
+
+      <DirectoryPickerModal
+        open={showDirPicker}
+        currentWorkspaceRoot={workspaceRoot}
+        recentWorkspaces={recentWorkspaces}
+        onClose={() => setShowDirPicker(false)}
+        onSelectWorkspace={handleSelectWorkspace}
+      />
     </div>
   );
 }
