@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type CSSProperties } from 'react';
 import {
   ChevronDown,
   ChevronRight,
@@ -33,6 +33,7 @@ interface SidebarProps {
   onDeleteFile: (path: string) => Promise<void>;
   onRefreshTree: () => void;
   onResetWorkspace: (template: WorkspaceTemplate) => Promise<void>;
+  width?: number;
 }
 
 function formatRelativeTime(ts: number): string {
@@ -210,6 +211,7 @@ export function Sidebar({
   onDeleteFile,
   onRefreshTree,
   onResetWorkspace,
+  width,
 }: SidebarProps) {
   const [creatingType, setCreatingType] = useState<'file' | null>(null);
   const [newPath, setNewPath] = useState('');
@@ -225,7 +227,10 @@ export function Sidebar({
   };
 
   return (
-    <aside className="w-64 shrink-0 border-r border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900/50 flex flex-col h-full overflow-hidden">
+    <aside
+      style={width ? ({ '--sidebar-w': `${width}px` } as CSSProperties) : undefined}
+      className="w-64 md:w-[var(--sidebar-w,256px)] shrink-0 border-r border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900/50 flex flex-col h-full overflow-hidden"
+    >
       {/* Sessions Section */}
       <div className="p-3 border-b border-slate-200 dark:border-slate-800">
         <div className="flex items-center justify-between mb-2 px-1">

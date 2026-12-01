@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import {
   AlertCircle,
   AtSign,
@@ -55,6 +55,7 @@ interface InspectorPanelProps {
   onApplyToolPreset: (preset: 'full' | 'readonly' | 'chat') => void;
   customInstruction: string;
   onChangeCustomInstruction: (val: string) => void;
+  width?: number;
 }
 
 const ALL_TOOL_INFO: Array<{ name: ToolName; title: string; desc: string; category: string }> = [
@@ -112,6 +113,7 @@ export function InspectorPanel({
   onApplyToolPreset,
   customInstruction,
   onChangeCustomInstruction,
+  width,
 }: InspectorPanelProps) {
   const [draft, setDraft] = useState(fileContent);
   const [isEditing, setIsEditing] = useState(false);
@@ -238,7 +240,10 @@ export function InspectorPanel({
       : PI_PRESETS;
 
   return (
-    <aside className="w-full lg:w-[440px] xl:w-[480px] shrink-0 border-l border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 flex flex-col h-full overflow-hidden">
+    <aside
+      style={width ? ({ '--inspector-w': `${width}px` } as CSSProperties) : undefined}
+      className="w-full md:w-[var(--inspector-w,460px)] shrink-0 border-l border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 flex flex-col h-full overflow-hidden"
+    >
       {/* Inspector Tab Strip */}
       <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50">
         <div className="flex items-center gap-1 p-0.5 bg-slate-200/70 dark:bg-slate-800 rounded-lg overflow-x-auto">

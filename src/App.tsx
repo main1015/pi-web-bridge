@@ -221,6 +221,116 @@ export default function App() {
   const [showInspector, setShowInspector] = useState(true);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('file');
 
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('pi_sidebar_width'));
+      if (Number.isFinite(saved) && saved >= 180 && saved <= 520) return saved;
+    } catch {
+      // ignore
+    }
+    return 256;
+  });
+  const [inspectorWidth, setInspectorWidth] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('pi_inspector_width'));
+      if (Number.isFinite(saved) && saved >= 300 && saved <= 820) return saved;
+    } catch {
+      // ignore
+    }
+    return 460;
+  });
+  const [resizingSide, setResizingSide] = useState<'left' | 'right' | null>(null);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      resizeCleanupRef.current?.();
+    };
+  }, []);
+
+  const startResize = useCallback(
+    (side: 'left' | 'right', e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      resizeCleanupRef.current?.();
+
+      const startX = e.clientX;
+      const startWidth = side === 'left' ? sidebarWidth : inspectorWidth;
+      let latestWidth = startWidth;
+
+      setResizingSide(side);
+      const prevCursor = document.body.style.cursor;
+      const prevSelect = document.body.style.userSelect;
+      document.body.style.cursor = 'col-resize';
+      document.body.style.userSelect = 'none';
+
+      const onMove = (ev: PointerEvent) => {
+        const minCenter = 280;
+        if (side === 'left') {
+          const maxAllowed = Math.max(
+            220,
+            Math.min(520, window.innerWidth - (showInspector ? inspectorWidth : 0) - minCenter)
+          );
+          latestWidth = Math.round(
+            Math.min(maxAllowed, Math.max(180, startWidth + (ev.clientX - startX)))
+          );
+          setSidebarWidth(latestWidth);
+        } else {
+          const maxAllowed = Math.max(
+            320,
+            Math.min(820, window.innerWidth - (showSidebar ? sidebarWidth : 0) - minCenter)
+          );
+          latestWidth = Math.round(
+            Math.min(maxAllowed, Math.max(300, startWidth + (startX - ev.clientX)))
+          );
+          setInspectorWidth(latestWidth);
+        }
+      };
+
+      const cleanup = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+        document.body.style.cursor = prevCursor;
+        document.body.style.userSelect = prevSelect;
+        setResizingSide(null);
+        resizeCleanupRef.current = null;
+      };
+
+      const onUp = () => {
+        try {
+          localStorage.setItem(
+            side === 'left' ? 'pi_sidebar_width' : 'pi_inspector_width',
+            String(latestWidth)
+          );
+        } catch {
+          // ignore
+        }
+        cleanup();
+      };
+
+      resizeCleanupRef.current = cleanup;
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    },
+    [inspectorWidth, showInspector, showSidebar, sidebarWidth]
+  );
+
+  const resetPanelWidth = useCallback((side: 'left' | 'right') => {
+    const def = side === 'left' ? 256 : 460;
+    if (side === 'left') {
+      setSidebarWidth(def);
+    } else {
+      setInspectorWidth(def);
+    }
+    try {
+      localStorage.setItem(side === 'left' ? 'pi_sidebar_width' : 'pi_inspector_width', String(def));
+    } catch {
+      // ignore
+    }
+  }, []);
+
   const [modelSettings, setModelSettings] = useState<ModelSettings>(() => loadSavedModelSettings());
   const [engineStatus, setEngineStatus] = useState<EngineStatus | null>(null);
 
@@ -1002,24 +1112,46 @@ export default function App() {
       {/* Main 3-Pane Workspace */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
         {showSidebar && (
-          <Sidebar
-            sessions={sessions}
-            activeSessionId={activeSession.id}
-            onSelectSession={handleSelectSession}
-            onNewSession={handleNewSession}
-            onDeleteSession={handleDeleteSession}
-            workspaceRoot={workspaceRoot}
-            isDefaultWorkspace={isDefaultWorkspace}
-            onOpenDirectoryPicker={() => setShowDirPicker(true)}
-            fileTree={fileTree}
-            activeFilePath={activeFilePath}
-            onOpenFile={(p) => openFile(p, true)}
-            onAttachFile={handleAttachFile}
-            onCreateFile={handleCreateFile}
-            onDeleteFile={handleDeleteFile}
-            onRefreshTree={() => refreshWorkspaceTree()}
-            onResetWorkspace={handleResetWorkspace}
-          />
+          <>
+            <Sidebar
+              sessions={sessions}
+              activeSessionId={activeSession.id}
+              onSelectSession={handleSelectSession}
+              onNewSession={handleNewSession}
+              onDeleteSession={handleDeleteSession}
+              workspaceRoot={workspaceRoot}
+              isDefaultWorkspace={isDefaultWorkspace}
+              onOpenDirectoryPicker={() => setShowDirPicker(true)}
+              fileTree={fileTree}
+              activeFilePath={activeFilePath}
+              onOpenFile={(p) => openFile(p, true)}
+              onAttachFile={handleAttachFile}
+              onCreateFile={handleCreateFile}
+              onDeleteFile={handleDeleteFile}
+              onRefreshTree={() => refreshWorkspaceTree()}
+              onResetWorkspace={handleResetWorkspace}
+              width={sidebarWidth}
+            />
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="拖动调整左侧边栏宽度"
+              title="拖动调整宽度，双击恢复默认"
+              onPointerDown={(e) => startResize('left', e)}
+              onDoubleClick={() => resetPanelWidth('left')}
+              className={`hidden md:flex relative w-1.5 -ml-[3px] -mr-[2px] shrink-0 cursor-col-resize z-20 items-center justify-center group select-none transition-colors ${
+                resizingSide === 'left' ? 'bg-slate-400/25 dark:bg-slate-500/25' : ''
+              }`}
+            >
+              <div
+                className={`w-[2px] h-8 rounded-full transition-colors ${
+                  resizingSide === 'left'
+                    ? 'bg-slate-700 dark:bg-slate-200'
+                    : 'bg-transparent group-hover:bg-slate-400 dark:group-hover:bg-slate-500'
+                }`}
+              />
+            </div>
+          </>
         )}
 
         <main className="flex-1 flex flex-col min-w-0 bg-slate-50 dark:bg-slate-950">
@@ -1217,30 +1349,52 @@ export default function App() {
         </main>
 
         {showInspector && (
-          <InspectorPanel
-            activeTab={inspectorTab}
-            onChangeTab={setInspectorTab}
-            onClose={() => setShowInspector(false)}
-            filePath={activeFilePath}
-            fileContent={activeFileContent}
-            fileMeta={activeFileMeta}
-            fileLoading={fileLoading}
-            onSaveFile={handleSaveFile}
-            onAttachFile={handleAttachFile}
-            shellHistory={shellHistory}
-            shellRunning={shellRunning}
-            onRunShell={handleRunShell}
-            onClearShell={() => setShellHistory([])}
-            modelSettings={modelSettings}
-            onChangeModelSettings={handleChangeModelSettings}
-            engineStatus={engineStatus}
-            onRefreshEngineStatus={refreshEngineStatus}
-            enabledTools={activeSession.enabledTools}
-            onToggleTool={handleToggleTool}
-            onApplyToolPreset={handleApplyToolPreset}
-            customInstruction={customInstruction}
-            onChangeCustomInstruction={setCustomInstruction}
-          />
+          <>
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="拖动调整右侧面板宽度"
+              title="拖动调整宽度，双击恢复默认"
+              onPointerDown={(e) => startResize('right', e)}
+              onDoubleClick={() => resetPanelWidth('right')}
+              className={`hidden md:flex relative w-1.5 -ml-[2px] -mr-[3px] shrink-0 cursor-col-resize z-20 items-center justify-center group select-none transition-colors ${
+                resizingSide === 'right' ? 'bg-slate-400/25 dark:bg-slate-500/25' : ''
+              }`}
+            >
+              <div
+                className={`w-[2px] h-8 rounded-full transition-colors ${
+                  resizingSide === 'right'
+                    ? 'bg-slate-700 dark:bg-slate-200'
+                    : 'bg-transparent group-hover:bg-slate-400 dark:group-hover:bg-slate-500'
+                }`}
+              />
+            </div>
+            <InspectorPanel
+              activeTab={inspectorTab}
+              onChangeTab={setInspectorTab}
+              onClose={() => setShowInspector(false)}
+              filePath={activeFilePath}
+              fileContent={activeFileContent}
+              fileMeta={activeFileMeta}
+              fileLoading={fileLoading}
+              onSaveFile={handleSaveFile}
+              onAttachFile={handleAttachFile}
+              shellHistory={shellHistory}
+              shellRunning={shellRunning}
+              onRunShell={handleRunShell}
+              onClearShell={() => setShellHistory([])}
+              modelSettings={modelSettings}
+              onChangeModelSettings={handleChangeModelSettings}
+              engineStatus={engineStatus}
+              onRefreshEngineStatus={refreshEngineStatus}
+              enabledTools={activeSession.enabledTools}
+              onToggleTool={handleToggleTool}
+              onApplyToolPreset={handleApplyToolPreset}
+              customInstruction={customInstruction}
+              onChangeCustomInstruction={setCustomInstruction}
+              width={inspectorWidth}
+            />
+          </>
         )}
       </div>
 
