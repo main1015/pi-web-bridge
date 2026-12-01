@@ -19,8 +19,30 @@ export interface ModelSettings {
 export interface EngineStatus {
   piCliAvailable: boolean;
   piVersion?: string;
+  piPath?: string;
   geminiConfigured: boolean;
   openaiKeyConfigured: boolean;
+}
+
+export interface EngineTrace {
+  engine: EngineMode;
+  command?: string;
+  pid?: number;
+  piPath?: string;
+  piVersion?: string;
+  resolvedModel?: string;
+  cwd?: string;
+  rpcEvents?: string[];
+}
+
+export interface EngineTestResult {
+  ok: boolean;
+  engine: EngineMode;
+  model: string;
+  latencyMs: number;
+  reply?: string;
+  error?: string;
+  trace?: EngineTrace;
 }
 
 export interface DiffLine {
@@ -50,6 +72,7 @@ export interface ChatMessage {
   timestamp: number;
   model?: string;
   engine?: EngineMode;
+  trace?: EngineTrace;
   usage?: {
     inputTokens?: number;
     outputTokens?: number;

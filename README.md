@@ -71,6 +71,7 @@ chmod +x start.sh
 | `-H, --host <地址>` | 指定监听地址（仅本机访问可用 `127.0.0.1`） | `0.0.0.0` |
 | `-w, --workspace <路径>` | 指定要管理的本地项目目录 | `./pi-workspace` |
 | `-k, --api-key <密钥>` | 临时传入 `GEMINI_API_KEY` | 读取 `.env` / 环境变量 |
+| `-n, --node <版本\|路径>` | 指定或自动切换 Node.js 版本或 `bin` 路径 | 自动优先切换 `24` |
 | `--prod` | 以生产模式启动（若无 `dist/` 会自动构建） | 开发模式 |
 | `--build` | 配合 `--prod` 强制重新执行前端打包 | 否 |
 | `--install` | 启动前强制执行一次 `npm install` | 否 |

@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { spawn } from 'node:child_process';
 import {
   GoogleGenAI,
@@ -12,6 +14,8 @@ import type {
   DiffLine,
   EngineMode,
   EngineStatus,
+  EngineTestResult,
+  EngineTrace,
   ThinkingOption,
   ToolName,
 } from '../src/types/pi.ts';
@@ -421,45 +425,148 @@ async function executeTool(
   }
 }
 
-export async function detectEnginesStatus(piCommand = 'pi'): Promise<EngineStatus> {
-  const geminiConfigured = Boolean(process.env.GEMINI_API_KEY);
-  const openaiKeyConfigured = Boolean(process.env.OPENAI_API_KEY);
+async function resolveExecutablePath(cmd: string): Promise<string | undefined> {
+  const trimmed = cmd.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.includes('/') || trimmed.includes('\\')) {
+    const abs = path.isAbsolute(trimmed) ? trimmed : path.resolve(WORKSPACE_ROOT, trimmed);
+    return fs.existsSync(abs) ? abs : undefined;
+  }
 
-  const piCheck = await new Promise<{ available: boolean; version?: string }>((resolve) => {
+  return await new Promise<string | undefined>((resolve) => {
+    const lookupBin = process.platform === 'win32' ? 'where' : 'which';
     try {
-      const child = spawn(piCommand, ['--version'], {
+      const child = spawn(lookupBin, [trimmed], {
         cwd: WORKSPACE_ROOT,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: ['ignore', 'pipe', 'ignore'],
       });
       let out = '';
       const timer = setTimeout(() => {
         child.kill('SIGKILL');
-        resolve({ available: false });
-      }, 1500);
-
+        resolve(undefined);
+      }, 1000);
       child.stdout.on('data', (d: Buffer) => {
         out += d.toString('utf8');
       });
       child.on('error', () => {
         clearTimeout(timer);
-        resolve({ available: false });
+        resolve(undefined);
       });
       child.on('close', (code) => {
         clearTimeout(timer);
         if (code === 0) {
-          resolve({ available: true, version: out.trim() || 'installed' });
+          const firstLine = out.split(/\r?\n/).map((s) => s.trim()).find(Boolean);
+          resolve(firstLine || undefined);
         } else {
-          resolve({ available: false });
+          resolve(undefined);
         }
       });
     } catch {
-      resolve({ available: false });
+      resolve(undefined);
     }
   });
+}
+
+function appendRpcEvent(events: string[], label: string): string[] {
+  const next = [...events];
+  if (label === 'message_update' && next.length > 0) {
+    const last = next[next.length - 1];
+    if (last === 'message_update') {
+      next[next.length - 1] = 'message_update ×2';
+      return next;
+    }
+    const match = /^message_update ×(\d+)$/.exec(last);
+    if (match) {
+      next[next.length - 1] = `message_update ×${Number(match[1]) + 1}`;
+      return next;
+    }
+  }
+  if (next.length >= 24) {
+    next.splice(1, 1);
+  }
+  next.push(label);
+  return next;
+}
+
+function extractResolvedModel(evt: Record<string, unknown>): string | undefined {
+  const msg = evt.message as { provider?: unknown; model?: unknown } | undefined;
+  const provider =
+    typeof msg?.provider === 'string'
+      ? msg.provider
+      : typeof evt.provider === 'string'
+      ? evt.provider
+      : undefined;
+  const model =
+    typeof msg?.model === 'string'
+      ? msg.model
+      : typeof evt.model === 'string'
+      ? evt.model
+      : undefined;
+  if (provider && model && !model.includes('/')) {
+    return `${provider}/${model}`;
+  }
+  return model || undefined;
+}
+
+function formatPiCommand(piCommand: string, cliArgs: string[]): string {
+  const parts = [piCommand];
+  for (let i = 0; i < cliArgs.length; i++) {
+    const arg = cliArgs[i];
+    if (arg === '--append-system-prompt' && i + 1 < cliArgs.length) {
+      parts.push(arg, '"<AGENTS.md>"');
+      i++;
+    } else if (/\s/.test(arg)) {
+      parts.push(JSON.stringify(arg));
+    } else {
+      parts.push(arg);
+    }
+  }
+  return parts.join(' ');
+}
+
+export async function detectEnginesStatus(piCommand = 'pi'): Promise<EngineStatus> {
+  const geminiConfigured = Boolean(process.env.GEMINI_API_KEY);
+  const openaiKeyConfigured = Boolean(process.env.OPENAI_API_KEY);
+
+  const [piPath, piCheck] = await Promise.all([
+    resolveExecutablePath(piCommand),
+    new Promise<{ available: boolean; version?: string }>((resolve) => {
+      try {
+        const child = spawn(piCommand, ['--version'], {
+          cwd: WORKSPACE_ROOT,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let out = '';
+        const timer = setTimeout(() => {
+          child.kill('SIGKILL');
+          resolve({ available: false });
+        }, 1500);
+
+        child.stdout.on('data', (d: Buffer) => {
+          out += d.toString('utf8');
+        });
+        child.on('error', () => {
+          clearTimeout(timer);
+          resolve({ available: false });
+        });
+        child.on('close', (code) => {
+          clearTimeout(timer);
+          if (code === 0) {
+            resolve({ available: true, version: out.trim() || 'installed' });
+          } else {
+            resolve({ available: false });
+          }
+        });
+      } catch {
+        resolve({ available: false });
+      }
+    }),
+  ]);
 
   return {
     piCliAvailable: piCheck.available,
     piVersion: piCheck.version,
+    piPath,
     geminiConfigured,
     openaiKeyConfigured,
   };
@@ -492,6 +599,11 @@ async function runGeminiAgentStream(params: AgentRunParams): Promise<void> {
     emit,
   } = params;
   const ai = getAiClient();
+  const targetModel = model || 'gemini-4-hydrogen';
+  emit('engine_trace', {
+    engine: 'gemini',
+    resolvedModel: targetModel,
+  } satisfies EngineTrace);
 
   const functionDeclarations = enabledTools.map((t) => TOOL_DECLARATIONS[t]).filter(Boolean);
   const contents = buildInitialContents(messages);
@@ -691,6 +803,11 @@ async function runOpenAICompatStream(params: AgentRunParams): Promise<void> {
   const endpoint = cleanBase.endsWith('/chat/completions')
     ? cleanBase
     : `${cleanBase}/chat/completions`;
+  emit('engine_trace', {
+    engine: 'openai-compat',
+    command: endpoint,
+    resolvedModel: model,
+  } satisfies EngineTrace);
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -922,6 +1039,9 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
     cliArgs.push('--append-system-prompt', customInstruction.trim());
   }
 
+  const piPath = await resolveExecutablePath(piCommand);
+  const fullCommand = formatPiCommand(piCommand, cliArgs);
+
   await new Promise<void>((resolve, reject) => {
     const child = spawn(piCommand, cliArgs, {
       cwd: WORKSPACE_ROOT,
@@ -933,6 +1053,27 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
     let settled = false;
     let streamedTextForTurn = false;
     const toolTimers = new Map<string, number>();
+    let rpcEvents: string[] = [];
+    let resolvedModel: string | undefined;
+
+    const emitTrace = () => {
+      emit('engine_trace', {
+        engine: 'pi-rpc',
+        command: fullCommand,
+        pid: child.pid,
+        piPath,
+        resolvedModel,
+        cwd: WORKSPACE_ROOT,
+        rpcEvents,
+      } satisfies EngineTrace);
+    };
+
+    if (child.pid) {
+      console.log(
+        `[pi-rpc] spawn pid=${child.pid} bin=${piPath ?? piCommand} cwd=${WORKSPACE_ROOT} cmd=${fullCommand}`
+      );
+      emitTrace();
+    }
 
     const finish = (err?: Error) => {
       if (settled) return;
@@ -997,11 +1138,26 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
         }
 
         const type = String(evt.type ?? '');
-        if (type === 'response' && evt.success === false) {
-          emit('error', { message: String(evt.error || 'pi RPC command failed') });
+        const maybeModel = extractResolvedModel(evt);
+        if (maybeModel) {
+          resolvedModel = maybeModel;
+        }
+
+        if (type === 'response') {
+          const cmd = typeof evt.command === 'string' ? evt.command : 'rpc';
+          rpcEvents = appendRpcEvent(rpcEvents, `response(${cmd})`);
+          if (evt.success === false) {
+            emitTrace();
+            emit('error', { message: String(evt.error || 'pi RPC command failed') });
+          } else {
+            emitTrace();
+          }
         } else if (type === 'message_start') {
           streamedTextForTurn = false;
+          rpcEvents = appendRpcEvent(rpcEvents, 'message_start');
+          emitTrace();
         } else if (type === 'message_update') {
+          rpcEvents = appendRpcEvent(rpcEvents, 'message_update');
           const ae = (evt.assistantMessageEvent as Record<string, unknown>) || evt;
           const aeType = String(ae.type ?? '');
           if (aeType === 'text_delta' && typeof ae.delta === 'string') {
@@ -1013,21 +1169,27 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
             streamedTextForTurn = true;
             emit('text_delta', { text: evt.delta });
           }
-        } else if (type === 'message_end' && !streamedTextForTurn) {
-          const msg = evt.message as { role?: string; content?: Array<{ type?: string; text?: string }> } | undefined;
-          if (msg?.role === 'assistant' && Array.isArray(msg.content)) {
-            const fullText = msg.content
-              .filter((c) => c.type === 'text' && typeof c.text === 'string')
-              .map((c) => c.text)
-              .join('');
-            if (fullText) {
-              emit('text_delta', { text: fullText });
+        } else if (type === 'message_end') {
+          rpcEvents = appendRpcEvent(rpcEvents, 'message_end');
+          emitTrace();
+          if (!streamedTextForTurn) {
+            const msg = evt.message as { role?: string; content?: Array<{ type?: string; text?: string }> } | undefined;
+            if (msg?.role === 'assistant' && Array.isArray(msg.content)) {
+              const fullText = msg.content
+                .filter((c) => c.type === 'text' && typeof c.text === 'string')
+                .map((c) => c.text)
+                .join('');
+              if (fullText) {
+                emit('text_delta', { text: fullText });
+              }
             }
           }
         } else if (type === 'tool_execution_start') {
           const id = String(evt.toolCallId || `pi_${Date.now()}`);
           const name = String(evt.toolName || evt.tool || 'bash') as ToolName;
           toolTimers.set(id, Date.now());
+          rpcEvents = appendRpcEvent(rpcEvents, `tool_start(${name})`);
+          emitTrace();
           emit('tool_start', {
             id,
             name,
@@ -1038,6 +1200,8 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
           const name = String(evt.toolName || evt.tool || 'bash') as ToolName;
           const start = toolTimers.get(id);
           const isErr = Boolean(evt.isError);
+          rpcEvents = appendRpcEvent(rpcEvents, `tool_end(${name})`);
+          emitTrace();
           let resultText = '';
           const resObj = evt.result as { content?: Array<{ text?: string }> } | string | undefined;
           if (typeof resObj === 'string') {
@@ -1059,7 +1223,12 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
             emit('workspace_changed', {});
           }
         } else if (type === 'agent_end' || type === 'agent_settled') {
+          rpcEvents = appendRpcEvent(rpcEvents, type);
+          emitTrace();
           if (type === 'agent_settled' || evt.willRetry !== true) {
+            console.log(
+              `[pi-rpc] done pid=${child.pid} model=${resolvedModel ?? (model || 'default')} events=${rpcEvents.join(' -> ')}`
+            );
             emit('done', { aborted: signal.aborted });
             try {
               child.stdin.end();
@@ -1075,6 +1244,7 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
 
     child.on('close', (code) => {
       if (!settled) {
+        emitTrace();
         if (code && code !== 0 && stderrBuf.trim()) {
           emit('error', { message: stderrBuf.trim() });
         }
@@ -1116,15 +1286,6 @@ export interface EngineTestParams {
   piProvider?: string;
 }
 
-export interface EngineTestResult {
-  ok: boolean;
-  engine: EngineMode;
-  model: string;
-  latencyMs: number;
-  reply?: string;
-  error?: string;
-}
-
 export async function testEngineConnection(params: EngineTestParams): Promise<EngineTestResult> {
   const start = Date.now();
   const {
@@ -1155,6 +1316,10 @@ export async function testEngineConnection(params: EngineTestParams): Promise<En
         model: targetModel,
         latencyMs: Date.now() - start,
         reply: (response.text ?? '').trim() || 'OK',
+        trace: {
+          engine: 'gemini',
+          resolvedModel: targetModel,
+        },
       };
     }
 
@@ -1189,6 +1354,7 @@ export async function testEngineConnection(params: EngineTestParams): Promise<En
           throw new Error(`HTTP ${res.status}: ${text.slice(0, 300)}`);
         }
         const data = (await res.json()) as {
+          model?: string;
           choices?: Array<{ message?: { content?: string } }>;
         };
         const reply = data.choices?.[0]?.message?.content?.trim() || 'OK';
@@ -1198,6 +1364,11 @@ export async function testEngineConnection(params: EngineTestParams): Promise<En
           model,
           latencyMs: Date.now() - start,
           reply,
+          trace: {
+            engine: 'openai-compat',
+            command: endpoint,
+            resolvedModel: data.model || model,
+          },
         };
       } finally {
         clearTimeout(timer);
@@ -1205,23 +1376,36 @@ export async function testEngineConnection(params: EngineTestParams): Promise<En
     }
 
     // pi-rpc test
-    const reply = await new Promise<string>((resolve, reject) => {
-      const cliArgs = ['--mode', 'rpc', '--no-tools', '--thinking', thinkingLevel.toLowerCase()];
-      if (piProvider && model) {
-        cliArgs.push('--model', `${piProvider}/${model}`);
-      } else if (model) {
-        cliArgs.push('--model', model);
-      }
+    const piPath = await resolveExecutablePath(piCommand);
+    const cliArgs = ['--mode', 'rpc', '--no-tools', '--thinking', thinkingLevel.toLowerCase()];
+    if (piProvider && model) {
+      cliArgs.push('--model', `${piProvider}/${model}`);
+    } else if (model) {
+      cliArgs.push('--model', model);
+    }
+    const fullCommand = formatPiCommand(piCommand, cliArgs);
 
+    const piResult = await new Promise<{
+      reply: string;
+      pid?: number;
+      resolvedModel?: string;
+      rpcEvents: string[];
+    }>((resolve, reject) => {
       const child = spawn(piCommand, cliArgs, {
         cwd: WORKSPACE_ROOT,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
 
+      if (child.pid) {
+        console.log(`[pi-rpc:test] spawn pid=${child.pid} bin=${piPath ?? piCommand} cmd=${fullCommand}`);
+      }
+
       let stdoutBuf = '';
       let stderrBuf = '';
       let collected = '';
       let settled = false;
+      let rpcEvents: string[] = [];
+      let resolvedModel: string | undefined;
 
       const timer = setTimeout(() => {
         if (!settled) {
@@ -1241,7 +1425,12 @@ export async function testEngineConnection(params: EngineTestParams): Promise<En
         } catch {
           // ignore
         }
-        resolve(text || 'OK');
+        resolve({
+          reply: text || 'OK',
+          pid: child.pid,
+          resolvedModel,
+          rpcEvents,
+        });
       };
 
       const doneErr = (err: Error) => {
@@ -1274,16 +1463,39 @@ export async function testEngineConnection(params: EngineTestParams): Promise<En
             continue;
           }
           const type = String(evt.type ?? '');
-          if (type === 'response' && evt.success === false) {
-            doneErr(new Error(String(evt.error || 'Pi RPC 返回失败')));
-            return;
+          const maybeModel = extractResolvedModel(evt);
+          if (maybeModel) {
+            resolvedModel = maybeModel;
           }
-          if (type === 'message_update') {
+
+          if (type === 'response') {
+            const cmd = typeof evt.command === 'string' ? evt.command : 'rpc';
+            rpcEvents = appendRpcEvent(rpcEvents, `response(${cmd})`);
+            if (evt.success === false) {
+              doneErr(new Error(String(evt.error || 'Pi RPC 返回失败')));
+              return;
+            }
+          } else if (type === 'message_start') {
+            rpcEvents = appendRpcEvent(rpcEvents, 'message_start');
+          } else if (type === 'message_update') {
+            rpcEvents = appendRpcEvent(rpcEvents, 'message_update');
             const ae = (evt.assistantMessageEvent as Record<string, unknown>) || evt;
             if (ae.type === 'text_delta' && typeof ae.delta === 'string') {
               collected += ae.delta;
             }
-          } else if (type === 'agent_settled' || (type === 'agent_end' && evt.willRetry === false)) {
+          } else if (type === 'message_end') {
+            rpcEvents = appendRpcEvent(rpcEvents, 'message_end');
+            if (!collected) {
+              const msg = evt.message as { role?: string; content?: Array<{ type?: string; text?: string }> } | undefined;
+              if (msg?.role === 'assistant' && Array.isArray(msg.content)) {
+                collected = msg.content
+                  .filter((c) => c.type === 'text' && typeof c.text === 'string')
+                  .map((c) => c.text)
+                  .join('');
+              }
+            }
+          } else if (type === 'agent_settled' || (type === 'agent_end' && evt.willRetry !== true)) {
+            rpcEvents = appendRpcEvent(rpcEvents, type);
             doneOk(collected.trim());
             return;
           }
@@ -1309,12 +1521,25 @@ export async function testEngineConnection(params: EngineTestParams): Promise<En
       );
     });
 
+    console.log(
+      `[pi-rpc:test] ok pid=${piResult.pid} model=${piResult.resolvedModel ?? model} events=${piResult.rpcEvents.join(' -> ')}`
+    );
+
     return {
       ok: true,
       engine,
       model,
       latencyMs: Date.now() - start,
-      reply,
+      reply: piResult.reply,
+      trace: {
+        engine: 'pi-rpc',
+        command: fullCommand,
+        pid: piResult.pid,
+        piPath,
+        resolvedModel: piResult.resolvedModel,
+        cwd: WORKSPACE_ROOT,
+        rpcEvents: piResult.rpcEvents,
+      },
     };
   } catch (err) {
     return {

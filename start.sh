@@ -8,6 +8,8 @@ CLI_PORT=""
 CLI_HOST=""
 CLI_WORKSPACE=""
 CLI_API_KEY=""
+TARGET_NODE="${NODE_VERSION:-24}"
+TARGET_NODE_EXPLICIT=0
 MODE="dev"
 FORCE_INSTALL=0
 FORCE_BUILD=0
@@ -24,6 +26,7 @@ Pi Web 本地启动脚本
   -H, --host <地址>        指定监听地址 (优先级高于 .env 中的 HOST，默认: 0.0.0.0)
   -w, --workspace <路径>   指定要管理的本地项目目录 (优先级高于 .env 中的 PI_WORKSPACE)
   -k, --api-key <密钥>     直接传入 GEMINI_API_KEY (不传则读取 .env 或当前环境变量)
+  -n, --node <版本|路径>   指定或自动切换 Node.js 主版本或 bin 路径 (默认优先切换至 24)
       --prod               以生产模式启动 (自动检查或构建 dist/)
       --build              配合 --prod 强制重新执行一次前端构建
       --install            启动前执行一次 npm install
@@ -31,7 +34,8 @@ Pi Web 本地启动脚本
 
 示例:
   ./start.sh
-  ./start.sh -p 8080
+  ./start.sh -p 8566
+  ./start.sh -n 24 -p 8566
   ./start.sh -p 4000 -H 127.0.0.1 -w ~/code/my-project
   ./start.sh --prod -p 3000
   ./start.sh -k "AIza..." -p 3000
@@ -80,6 +84,17 @@ while [[ $# -gt 0 ]]; do
       CLI_API_KEY="${1#*=}"
       shift
       ;;
+    -n|--node)
+      [[ $# -lt 2 ]] && { echo "错误: $1 缺少 Node 版本或路径参数" >&2; exit 1; }
+      TARGET_NODE="$2"
+      TARGET_NODE_EXPLICIT=1
+      shift 2
+      ;;
+    --node=*)
+      TARGET_NODE="${1#*=}"
+      TARGET_NODE_EXPLICIT=1
+      shift
+      ;;
     --prod)
       MODE="prod"
       shift
@@ -108,10 +123,136 @@ if [[ -n "$CLI_PORT" ]]; then
   fi
 fi
 
-# 检查 Node.js
+get_node_major() {
+  if command -v node >/dev/null 2>&1; then
+    node -p "process.versions.node.split('.')[0]" 2>/dev/null || echo "0"
+  else
+    echo "0"
+  fi
+}
+
+try_prepend_node_dir() {
+  local dir="$1"
+  if [[ -x "$dir/node" ]]; then
+    export PATH="$dir:$PATH"
+    hash -r 2>/dev/null || true
+    return 0
+  fi
+  return 1
+}
+
+switch_node_version() {
+  local wanted="$1"
+
+  # 如果传入的是具体路径（bin 目录或 node 可执行文件）
+  if [[ "$wanted" == */* ]]; then
+    local bin_dir="$wanted"
+    if [[ -f "$wanted" && -x "$wanted" ]]; then
+      bin_dir="$(dirname "$wanted")"
+    fi
+    if try_prepend_node_dir "$bin_dir"; then
+      return 0
+    fi
+    echo "错误: 指定的 Node 路径无效或不可执行: $wanted" >&2
+    exit 1
+  fi
+
+  local current_major
+  current_major="$(get_node_major)"
+  if [[ "$current_major" == "$wanted" ]]; then
+    return 0
+  fi
+
+  # 1. 尝试 nvm（暂时关闭 -u/-e 防止 nvm.sh 内部脚本触发 nounset）
+  local nvm_dir="${NVM_DIR:-$HOME/.nvm}"
+  if [[ -s "$nvm_dir/nvm.sh" ]]; then
+    set +eu
+    # shellcheck disable=SC1090
+    source "$nvm_dir/nvm.sh" >/dev/null 2>&1
+    nvm use "$wanted" >/dev/null 2>&1 || true
+    set -eu
+    if [[ "$(get_node_major)" == "$wanted" ]]; then
+      return 0
+    fi
+  fi
+
+  # 2. 尝试 fnm
+  if command -v fnm >/dev/null 2>&1; then
+    set +eu
+    eval "$(fnm env --shell bash 2>/dev/null)" || true
+    fnm use "$wanted" >/dev/null 2>&1 || true
+    set -eu
+    if [[ "$(get_node_major)" == "$wanted" ]]; then
+      return 0
+    fi
+  fi
+
+  # 3. 尝试 mise
+  if command -v mise >/dev/null 2>&1; then
+    local mise_bin
+    mise_bin="$(mise where "node@$wanted" 2>/dev/null || true)"
+    if [[ -n "$mise_bin" ]] && try_prepend_node_dir "$mise_bin/bin"; then
+      if [[ "$(get_node_major)" == "$wanted" ]]; then
+        return 0
+      fi
+    fi
+  fi
+
+  # 4. 直接扫描常见版本管理器与系统目录中的 Node 目标版本
+  local candidates=()
+  local pattern
+  for pattern in \
+    "$HOME/.nvm/versions/node/v${wanted}".*/bin \
+    "$HOME/.local/share/fnm/node-versions/v${wanted}".*/installation/bin \
+    "$HOME/.fnm/node-versions/v${wanted}".*/installation/bin \
+    "/usr/local/n/versions/node/${wanted}".*/bin \
+    "${N_PREFIX:-/usr/local}/n/versions/node/${wanted}".*/bin \
+    "$HOME/.local/share/mise/installs/node/${wanted}".*/bin \
+    "$HOME/.asdf/installs/nodejs/${wanted}".*/bin \
+    "$HOME/.volta/tools/image/node/${wanted}".*/bin \
+    "$HOME/.local/node-v${wanted}".*/bin \
+    "$HOME/node-v${wanted}".*/bin \
+    "/opt/node-v${wanted}".*/bin \
+    "/usr/local/node-v${wanted}".*/bin \
+    "/opt/homebrew/opt/node@${wanted}/bin" \
+    "/usr/local/opt/node@${wanted}/bin" \
+    "/usr/local/lib/nodejs/node-v${wanted}".*/bin; do
+    if [[ -d "$pattern" && -x "$pattern/node" ]]; then
+      candidates+=("$pattern")
+    fi
+  done
+
+  if (( ${#candidates[@]} > 0 )); then
+    local best_dir
+    best_dir="$(printf '%s\n' "${candidates[@]}" | sort -V | tail -n 1)"
+    if try_prepend_node_dir "$best_dir"; then
+      return 0
+    fi
+  fi
+
+  return 1
+}
+
+# 自动尝试切换到目标 Node.js 版本（默认 24）
+if ! switch_node_version "$TARGET_NODE"; then
+  if [[ "$TARGET_NODE_EXPLICIT" -eq 1 ]]; then
+    echo "错误: 未在本机找到 Node.js v${TARGET_NODE}，请用 -n /path/to/node24/bin 指定路径。" >&2
+    exit 1
+  fi
+fi
+
+# 检查 Node.js 可用性
 if ! command -v node >/dev/null 2>&1; then
-  echo "错误: 未检测到 Node.js，请先安装 Node.js 20+。" >&2
+  echo "错误: 未检测到 Node.js，请先安装 Node.js 22+ / 24+。" >&2
   exit 1
+fi
+
+NODE_VER_STR="$(node -v)"
+NODE_MAJOR="$(get_node_major)"
+echo "使用 Node.js: ${NODE_VER_STR} ($(command -v node))"
+
+if (( NODE_MAJOR < 22 )); then
+  echo "警告: 当前仍在使用 Node.js ${NODE_VER_STR}（未自动找到 Node ${TARGET_NODE}）。Vite 8 建议 Node >= 22，如启动报错请用 ./start.sh -n /你的node24目录/bin" >&2
 fi
 
 # 安装依赖

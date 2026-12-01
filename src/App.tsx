@@ -19,6 +19,7 @@ import { ToolCallBlock } from './components/ToolCallBlock';
 import type {
   ChatMessage,
   EngineStatus,
+  EngineTrace,
   ModelSettings,
   SessionRecord,
   SessionSummary,
@@ -113,6 +114,91 @@ function ThoughtSection({ thinking, streaming }: { thinking: string; streaming: 
       {open && (
         <div className="px-3 py-2.5 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400 whitespace-pre-wrap leading-relaxed font-mono max-h-64 overflow-y-auto">
           {thinking}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function EngineTraceStrip({ trace, model }: { trace: EngineTrace; model?: string }) {
+  const [open, setOpen] = useState(false);
+
+  if (trace.engine !== 'pi-rpc') {
+    const label =
+      trace.engine === 'openai-compat'
+        ? `OpenAI 兼容接口${trace.command ? ` · ${trace.command}` : ''}`
+        : '直连内置 Gemini API';
+    const resolved = trace.resolvedModel || model;
+    return (
+      <div className="text-[11px] text-slate-400 dark:text-slate-500 font-mono tabular-nums pt-0.5 break-all">
+        {label}
+        {resolved ? ` · ${resolved}` : ''}
+      </div>
+    );
+  }
+
+  return (
+    <div className="mt-1 border border-slate-200 dark:border-slate-800 rounded-lg bg-slate-50/60 dark:bg-slate-900/40 overflow-hidden">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="w-full flex items-center justify-between gap-2 px-3 py-1.5 text-[11px] font-mono text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 transition-colors"
+      >
+        <span className="inline-flex items-center gap-1.5 min-w-0 truncate tabular-nums">
+          {open ? (
+            <ChevronDown className="w-3 h-3 shrink-0" />
+          ) : (
+            <ChevronRight className="w-3 h-3 shrink-0" />
+          )}
+          <span className="text-emerald-700 dark:text-emerald-400 font-medium">
+            经由本地 pi CLI
+          </span>
+          {trace.pid && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span>PID {trace.pid}</span>
+            </>
+          )}
+          {(trace.resolvedModel || model) && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="truncate">{trace.resolvedModel || model}</span>
+            </>
+          )}
+        </span>
+        <span className="shrink-0 text-[11px] opacity-70 tabular-nums">
+          {trace.rpcEvents && trace.rpcEvents.length > 0
+            ? `${trace.rpcEvents.length} 步 RPC 事件`
+            : 'RPC 链路'}
+        </span>
+      </button>
+
+      {open && (
+        <div className="px-3 py-2 border-t border-slate-200 dark:border-slate-800 text-[11px] font-mono text-slate-600 dark:text-slate-400 space-y-1">
+          {trace.piPath && (
+            <div className="break-all">
+              <span className="text-slate-400 dark:text-slate-500">可执行文件：</span>
+              {trace.piPath}
+            </div>
+          )}
+          {trace.command && (
+            <div className="break-all">
+              <span className="text-slate-400 dark:text-slate-500">启动命令：</span>
+              {trace.command}
+            </div>
+          )}
+          {trace.cwd && (
+            <div className="break-all">
+              <span className="text-slate-400 dark:text-slate-500">工作目录：</span>
+              {trace.cwd}
+            </div>
+          )}
+          {trace.rpcEvents && trace.rpcEvents.length > 0 && (
+            <div className="break-words leading-relaxed">
+              <span className="text-slate-400 dark:text-slate-500">JSONL 事件流：</span>
+              {trace.rpcEvents.join(' → ')}
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -457,6 +543,9 @@ export default function App() {
               }));
             } else if (eventName === 'workspace_changed') {
               refreshWorkspaceTree();
+            } else if (eventName === 'engine_trace') {
+              const trace = payload as unknown as EngineTrace;
+              updateAssistant((m) => ({ ...m, trace }));
             } else if (eventName === 'turn_done') {
               const usage = payload.usage as ChatMessage['usage'];
               updateAssistant((m) => ({ ...m, usage }));
@@ -971,6 +1060,8 @@ export default function App() {
                             已由用户中断当前执行
                           </div>
                         )}
+
+                        {msg.trace && <EngineTraceStrip trace={msg.trace} model={msg.model} />}
 
                         {msg.usage && (msg.usage.inputTokens || msg.usage.outputTokens) ? (
                           <div className="text-[11px] text-slate-400 dark:text-slate-500 font-mono tabular-nums pt-1">

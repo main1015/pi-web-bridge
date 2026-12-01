@@ -19,6 +19,7 @@ import {
 import type {
   EngineMode,
   EngineStatus,
+  EngineTestResult,
   ModelSettings,
   ShellHistoryEntry,
   ThinkingOption,
@@ -118,12 +119,7 @@ export function InspectorPanel({
   const [savedNotice, setSavedNotice] = useState(false);
   const [checkingEngine, setCheckingEngine] = useState(false);
   const [testingModel, setTestingModel] = useState(false);
-  const [testResult, setTestResult] = useState<{
-    ok: boolean;
-    latencyMs: number;
-    reply?: string;
-    error?: string;
-  } | null>(null);
+  const [testResult, setTestResult] = useState<EngineTestResult | null>(null);
 
   const [shellInput, setShellInput] = useState('');
   const [cmdHistoryIdx, setCmdHistoryIdx] = useState(-1);
@@ -218,16 +214,13 @@ export function InspectorPanel({
           piProvider: modelSettings.piProvider,
         }),
       });
-      const data = (await res.json()) as {
-        ok: boolean;
-        latencyMs: number;
-        reply?: string;
-        error?: string;
-      };
+      const data = (await res.json()) as EngineTestResult;
       setTestResult(data);
     } catch (err) {
       setTestResult({
         ok: false,
+        engine: modelSettings.engine,
+        model: modelSettings.model,
         latencyMs: 0,
         error: err instanceof Error ? err.message : '网络请求失败',
       });
@@ -574,6 +567,11 @@ export function InspectorPanel({
                       )}
                     </div>
                     <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">{opt.desc}</p>
+                    {opt.id === 'pi-rpc' && engineStatus?.piPath && (
+                      <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 mt-1 truncate">
+                        路径：{engineStatus.piPath}
+                      </p>
+                    )}
                   </button>
                 );
               })}
@@ -796,6 +794,45 @@ export function InspectorPanel({
                 {testResult.reply && (
                   <div className="font-mono text-[11px] opacity-90 break-words">
                     返回：{testResult.reply}
+                  </div>
+                )}
+                {testResult.trace && (
+                  <div className="pt-1.5 mt-1.5 border-t border-emerald-200/70 dark:border-emerald-900/50 space-y-1 font-mono text-[11px] opacity-90">
+                    {testResult.trace.engine === 'pi-rpc' && (
+                      <>
+                        <div className="flex flex-wrap gap-x-3 gap-y-0.5 tabular-nums">
+                          <span>已通过本地 pi CLI 进程执行</span>
+                          {testResult.trace.pid && <span>PID {testResult.trace.pid}</span>}
+                          {testResult.trace.resolvedModel && (
+                            <span>解析模型: {testResult.trace.resolvedModel}</span>
+                          )}
+                        </div>
+                        {testResult.trace.piPath && (
+                          <div className="break-all opacity-80">路径：{testResult.trace.piPath}</div>
+                        )}
+                        {testResult.trace.command && (
+                          <div className="break-all opacity-80">命令：{testResult.trace.command}</div>
+                        )}
+                        {testResult.trace.rpcEvents && testResult.trace.rpcEvents.length > 0 && (
+                          <div className="break-words opacity-80">
+                            RPC 事件：{testResult.trace.rpcEvents.join(' → ')}
+                          </div>
+                        )}
+                      </>
+                    )}
+                    {testResult.trace.engine === 'openai-compat' && testResult.trace.command && (
+                      <div className="break-all opacity-80">
+                        接口：{testResult.trace.command}
+                        {testResult.trace.resolvedModel
+                          ? ` · 模型 ${testResult.trace.resolvedModel}`
+                          : ''}
+                      </div>
+                    )}
+                    {testResult.trace.engine === 'gemini' && testResult.trace.resolvedModel && (
+                      <div className="break-all opacity-80">
+                        直连 Gemini API · 模型 {testResult.trace.resolvedModel}
+                      </div>
+                    )}
                   </div>
                 )}
                 {testResult.error && (
