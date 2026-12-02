@@ -270,6 +270,28 @@ function mapThinkingLevel(level: ThinkingOption): ThinkingLevel {
   return ThinkingLevel.HIGH;
 }
 
+function estimateTokens(text: string): number {
+  if (!text) return 0;
+  let nonAscii = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) > 127) nonAscii++;
+  }
+  const ascii = text.length - nonAscii;
+  return Math.ceil(nonAscii * 1.15 + ascii / 3.5);
+}
+
+function truncateTextToTokens(text: string, maxTokens: number, suffix: string): string {
+  if (!text || maxTokens <= 0 || estimateTokens(text) <= maxTokens) return text;
+  const approxRatio = maxTokens / Math.max(1, estimateTokens(text));
+  let cutoff = Math.max(80, Math.floor(text.length * approxRatio * 0.9));
+  let sliced = text.slice(0, cutoff);
+  while (sliced.length > 80 && estimateTokens(sliced + suffix) > maxTokens) {
+    cutoff = Math.floor(cutoff * 0.85);
+    sliced = text.slice(0, cutoff);
+  }
+  return `${sliced.trimEnd()}\n${suffix}`;
+}
+
 function buildSystemInstruction(enabledTools: ToolName[], customInstruction?: string): string {
   const toolList = enabledTools.length > 0 ? enabledTools.join(', ') : 'none (chat only)';
   return [
@@ -277,6 +299,7 @@ function buildSystemInstruction(enabledTools: ToolName[], customInstruction?: st
     `Available tools in this session: ${toolList}.`,
     'Guidelines:',
     '- Always inspect existing files with `read`, `ls`, `find`, or `grep` before making assumptions or edits.',
+    '- When reading large files, use `read` with `offset` and `limit` (e.g. 120 lines per chunk) to preserve context.',
     '- Prefer targeted `edit` calls over rewriting entire files with `write` when modifying existing files.',
     '- After editing code, verify your changes using `bash` (for example running tests or executing the script) if `bash` is enabled.',
     '- Keep explanations clear, concise, and direct. Respond in the same language as the user.',
@@ -287,14 +310,61 @@ function buildSystemInstruction(enabledTools: ToolName[], customInstruction?: st
     .join('\n');
 }
 
-function formatUserPromptWithFiles(msg: ChatMessage): string {
+function buildCompactPiSystemPrompt(enabledTools: ToolName[], customInstruction?: string): string {
+  const toolList = enabledTools.length > 0 ? enabledTools.join(', ') : 'none (chat only)';
+  const lines = [
+    `You are Pi, a precise coding agent. Enabled tools: ${toolList}.`,
+    'Be concise. Inspect files before editing; read large files in small chunks (offset/limit<=120) to keep context within budget.',
+  ];
+  if (customInstruction?.trim()) {
+    lines.push(`Workspace rules:\n${customInstruction.trim()}`);
+  }
+  return lines.join('\n');
+}
+
+function formatUserPromptWithFiles(
+  msg: ChatMessage,
+  options?: { hasReadTool?: boolean; maxAttachmentTokens?: number }
+): string {
   let text = msg.content;
+  const hasReadTool = options?.hasReadTool ?? false;
+  const maxAttachmentTokens = options?.maxAttachmentTokens ?? 2400;
+
   if (msg.attachedFiles && msg.attachedFiles.length > 0) {
+    const perFileBudget = Math.max(
+      260,
+      Math.floor(maxAttachmentTokens / msg.attachedFiles.length)
+    );
     const snippets: string[] = [];
+
     for (const filePath of msg.attachedFiles) {
       try {
-        const { numbered } = readWorkspaceFile(filePath, 1, 250);
-        snippets.push(`<attached_file path="${filePath}">\n${numbered}\n</attached_file>`);
+        if (hasReadTool) {
+          const { numbered, totalLines, size } = readWorkspaceFile(filePath, 1, 45);
+          if (totalLines <= 40 && estimateTokens(numbered) <= Math.min(450, perFileBudget)) {
+            snippets.push(
+              `<attached_file path="${filePath}" lines="${totalLines}">\n${numbered}\n</attached_file>`
+            );
+          } else {
+            const preview = readWorkspaceFile(filePath, 1, 20);
+            const clippedPreview = truncateTextToTokens(
+              preview.numbered,
+              Math.min(320, perFileBudget),
+              '... [preview truncated]'
+            );
+            snippets.push(
+              `<attached_file path="${filePath}" total_lines="${totalLines}" size_bytes="${size}" preview_lines="1-20">\n${clippedPreview}\n</attached_file>\n[Context hint: Only a short preview of "${filePath}" is inline. Use \`read\` with offset/limit (e.g. limit=120) to inspect the rest as needed.]`
+            );
+          }
+        } else {
+          const { numbered, totalLines } = readWorkspaceFile(filePath, 1, 200);
+          const clipped = truncateTextToTokens(
+            numbered,
+            perFileBudget,
+            `... [truncated for context budget, total ${totalLines} lines]`
+          );
+          snippets.push(`<attached_file path="${filePath}">\n${clipped}\n</attached_file>`);
+        }
       } catch {
         snippets.push(`<attached_file path="${filePath}">[File unavailable]</attached_file>`);
       }
@@ -304,12 +374,15 @@ function formatUserPromptWithFiles(msg: ChatMessage): string {
   return text;
 }
 
-function buildInitialContents(messages: ChatMessage[]): Content[] {
+function buildInitialContents(messages: ChatMessage[], hasReadTool = true): Content[] {
   const contents: Content[] = [];
   for (const msg of messages) {
     if (msg.role === 'system') continue;
     if (msg.role === 'user') {
-      contents.push({ role: 'user', parts: [{ text: formatUserPromptWithFiles(msg) }] });
+      contents.push({
+        role: 'user',
+        parts: [{ text: formatUserPromptWithFiles(msg, { hasReadTool, maxAttachmentTokens: 4000 }) }],
+      });
     } else if (msg.role === 'assistant' && msg.content.trim()) {
       contents.push({ role: 'model', parts: [{ text: msg.content }] });
     }
@@ -320,14 +393,15 @@ function buildInitialContents(messages: ChatMessage[]): Content[] {
 async function executeTool(
   name: ToolName,
   args: Record<string, unknown>,
-  signal: AbortSignal
+  signal: AbortSignal,
+  defaultReadLimit = 400
 ): Promise<{ output: string; status: 'done' | 'error'; diff?: DiffLine[]; mutated: boolean }> {
   try {
     switch (name) {
       case 'read': {
         const filePath = String(args.path ?? '');
         const offset = typeof args.offset === 'number' ? args.offset : 1;
-        const limit = typeof args.limit === 'number' ? args.limit : 400;
+        const limit = typeof args.limit === 'number' ? args.limit : defaultReadLimit;
         const res = readWorkspaceFile(filePath, offset, limit);
         return {
           output: `File: ${filePath} (${res.totalLines} lines, ${res.size} bytes)\n${res.numbered}`,
@@ -508,12 +582,71 @@ function extractResolvedModel(evt: Record<string, unknown>): string | undefined 
   return model || undefined;
 }
 
+const piCapabilitiesCache = new Map<string, Promise<Set<string>>>();
+
+function getPiCapabilities(piCommand: string): Promise<Set<string>> {
+  const key = piCommand.trim() || 'pi';
+  const existing = piCapabilitiesCache.get(key);
+  if (existing) return existing;
+
+  const probe = new Promise<Set<string>>((resolve) => {
+    const supported = new Set<string>();
+    try {
+      const child = spawn(key, ['--help'], {
+        cwd: WORKSPACE_ROOT,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let out = '';
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL');
+        resolve(supported);
+      }, 1500);
+      child.stdout.on('data', (d: Buffer) => {
+        out += d.toString('utf8');
+      });
+      child.stderr.on('data', (d: Buffer) => {
+        out += d.toString('utf8');
+      });
+      child.on('error', () => {
+        clearTimeout(timer);
+        resolve(supported);
+      });
+      child.on('close', () => {
+        clearTimeout(timer);
+        const candidates = [
+          '--no-extensions',
+          '--no-skills',
+          '--no-prompt-templates',
+          '--no-themes',
+          '--no-session',
+          '--system-prompt',
+          '--append-system-prompt',
+        ];
+        for (const flag of candidates) {
+          if (out.includes(flag)) {
+            supported.add(flag);
+          }
+        }
+        resolve(supported);
+      });
+    } catch {
+      resolve(supported);
+    }
+  });
+
+  piCapabilitiesCache.set(key, probe);
+  return probe;
+}
+
 function formatPiCommand(piCommand: string, cliArgs: string[]): string {
   const parts = [piCommand];
   for (let i = 0; i < cliArgs.length; i++) {
     const arg = cliArgs[i];
     if (arg === '--append-system-prompt' && i + 1 < cliArgs.length) {
       parts.push(arg, '"<AGENTS.md>"');
+      i++;
+    } else if (arg === '--system-prompt' && i + 1 < cliArgs.length) {
+      parts.push(arg, '"<compact>"');
       i++;
     } else if (/\s/.test(arg)) {
       parts.push(JSON.stringify(arg));
@@ -581,6 +714,8 @@ export interface AgentRunParams {
   baseUrl?: string;
   piCommand?: string;
   piProvider?: string;
+  piSlimMode?: boolean;
+  contextBudget?: number;
   enabledTools: ToolName[];
   customInstruction?: string;
   signal: AbortSignal;
@@ -606,7 +741,7 @@ async function runGeminiAgentStream(params: AgentRunParams): Promise<void> {
   } satisfies EngineTrace);
 
   const functionDeclarations = enabledTools.map((t) => TOOL_DECLARATIONS[t]).filter(Boolean);
-  const contents = buildInitialContents(messages);
+  const contents = buildInitialContents(messages, enabledTools.includes('read'));
   const systemInstruction = buildSystemInstruction(enabledTools, customInstruction);
 
   let totalInputTokens = 0;
@@ -787,12 +922,45 @@ interface OpenAIMessage {
   }>;
 }
 
+function compactOpenAIMessages(messages: OpenAIMessage[], maxInputTokens: number): void {
+  if (maxInputTokens <= 0) return;
+  const estimateAll = () =>
+    messages.reduce((sum, m) => sum + estimateTokens(m.content || '') + 16, 0);
+
+  // Drop oldest non-system messages (keeping system at index 0 and latest user turn)
+  while (messages.length > 3 && estimateAll() > maxInputTokens) {
+    // If removing an assistant message with tool_calls, also remove its following tool responses
+    const idx = 1;
+    const removed = messages.splice(idx, 1)[0];
+    if (removed?.role === 'assistant' && removed.tool_calls && removed.tool_calls.length > 0) {
+      while (messages.length > 2 && messages[idx]?.role === 'tool') {
+        messages.splice(idx, 1);
+      }
+    }
+  }
+
+  // If still over budget, trim long tool/assistant messages except the very last message
+  if (estimateAll() > maxInputTokens) {
+    for (let i = 1; i < messages.length - 1; i++) {
+      const m = messages[i];
+      if (m.content && estimateTokens(m.content) > 450) {
+        m.content = truncateTextToTokens(
+          m.content,
+          350,
+          '... [trimmed to fit context budget]'
+        );
+      }
+    }
+  }
+}
+
 async function runOpenAICompatStream(params: AgentRunParams): Promise<void> {
   const {
     messages,
     model,
     baseUrl = 'http://localhost:11434/v1',
     maxSteps = 12,
+    contextBudget = 0,
     enabledTools,
     customInstruction,
     signal,
@@ -817,19 +985,39 @@ async function runOpenAICompatStream(params: AgentRunParams): Promise<void> {
     headers.Authorization = `Bearer ${apiKey}`;
   }
 
-  const chatMessages: OpenAIMessage[] = [
-    { role: 'system', content: buildSystemInstruction(enabledTools, customInstruction) },
-  ];
+  const hasReadTool = enabledTools.includes('read');
+  const systemText =
+    contextBudget > 0 && contextBudget <= 16384
+      ? buildCompactPiSystemPrompt(enabledTools, customInstruction)
+      : buildSystemInstruction(enabledTools, customInstruction);
+  const maxAttachmentTokens =
+    contextBudget > 0
+      ? Math.max(400, Math.floor(contextBudget * 0.28))
+      : 3200;
+
+  const chatMessages: OpenAIMessage[] = [{ role: 'system', content: systemText }];
 
   for (const m of messages) {
     if (m.role === 'user') {
-      chatMessages.push({ role: 'user', content: formatUserPromptWithFiles(m) });
+      chatMessages.push({
+        role: 'user',
+        content: formatUserPromptWithFiles(m, { hasReadTool, maxAttachmentTokens }),
+      });
     } else if (m.role === 'assistant' && m.content.trim()) {
       chatMessages.push({ role: 'assistant', content: m.content });
     }
   }
 
   const tools = enabledTools.length > 0 ? toOpenAITools(enabledTools) : undefined;
+  const toolOverhead = enabledTools.length * 210;
+  const maxInputTokens =
+    contextBudget > 0
+      ? Math.max(900, contextBudget - toolOverhead - Math.max(1500, Math.floor(contextBudget * 0.35)))
+      : 0;
+  const defaultReadLimit = contextBudget > 0 && contextBudget <= 16384 ? 120 : 400;
+  const maxToolOutputTokens =
+    contextBudget > 0 ? Math.max(500, Math.floor(contextBudget * 0.28)) : 6000;
+
   const clampedSteps = Math.min(Math.max(1, maxSteps), 30);
   let totalInputTokens = 0;
   let totalOutputTokens = 0;
@@ -838,6 +1026,10 @@ async function runOpenAICompatStream(params: AgentRunParams): Promise<void> {
     if (signal.aborted) {
       emit('done', { aborted: true });
       return;
+    }
+
+    if (maxInputTokens > 0) {
+      compactOpenAIMessages(chatMessages, maxInputTokens);
     }
 
     const res = await fetch(endpoint, {
@@ -967,7 +1159,7 @@ async function runOpenAICompatStream(params: AgentRunParams): Promise<void> {
       emit('tool_start', { id: c.id, name: toolName, args: parsedArgs });
 
       const toolRes = enabledTools.includes(toolName)
-        ? await executeTool(toolName, parsedArgs, signal)
+        ? await executeTool(toolName, parsedArgs, signal, defaultReadLimit)
         : {
             output: `Tool "${toolName}" is disabled by the active session allowlist.`,
             status: 'error' as const,
@@ -985,10 +1177,16 @@ async function runOpenAICompatStream(params: AgentRunParams): Promise<void> {
         durationMs: Date.now() - startTime,
       });
 
+      const modelToolOutput = truncateTextToTokens(
+        toolRes.output,
+        maxToolOutputTokens,
+        '... [output truncated to fit context budget; request smaller offset/limit if needed]'
+      );
+
       chatMessages.push({
         role: 'tool',
         tool_call_id: c.id,
-        content: toolRes.output,
+        content: modelToolOutput,
       });
     }
 
@@ -1010,7 +1208,10 @@ interface PiRpcMessage {
   content?: Array<{ type?: string; text?: string; thinking?: string }>;
 }
 
-function buildPiPromptText(messages: ChatMessage[]): string {
+function buildPiPromptText(
+  messages: ChatMessage[],
+  options: { enabledTools: ToolName[]; contextBudget?: number; slimMode?: boolean }
+): string {
   const latestUserIdx = (() => {
     for (let i = messages.length - 1; i >= 0; i--) {
       if (messages[i].role === 'user') return i;
@@ -1019,7 +1220,30 @@ function buildPiPromptText(messages: ChatMessage[]): string {
   })();
   if (latestUserIdx === -1) return '';
 
-  const latestPrompt = formatUserPromptWithFiles(messages[latestUserIdx]);
+  const hasReadTool = options.enabledTools.includes('read');
+  const budget = options.contextBudget && options.contextBudget > 0 ? options.contextBudget : 0;
+  const slimMode = options.slimMode !== false;
+
+  const fixedOverhead =
+    (slimMode ? 120 : 2500) + options.enabledTools.length * 210;
+  const generationReserve =
+    budget > 0 ? Math.max(1600, Math.floor(budget * 0.38)) : 0;
+  const totalPromptBudget =
+    budget > 0
+      ? Math.max(700, budget - fixedOverhead - generationReserve)
+      : 10000;
+
+  const maxAttachmentTokens = Math.max(350, Math.floor(totalPromptBudget * 0.45));
+  let latestPrompt = formatUserPromptWithFiles(messages[latestUserIdx], {
+    hasReadTool,
+    maxAttachmentTokens,
+  });
+  latestPrompt = truncateTextToTokens(
+    latestPrompt,
+    Math.max(500, Math.floor(totalPromptBudget * 0.85)),
+    '... [prompt truncated to fit context window]'
+  );
+
   const priorTurns = messages
     .slice(0, latestUserIdx)
     .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.content.trim().length > 0);
@@ -1028,12 +1252,41 @@ function buildPiPromptText(messages: ChatMessage[]): string {
     return latestPrompt;
   }
 
-  const historyBlock = priorTurns
-    .slice(-10)
-    .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content.trim()}`)
-    .join('\n\n');
+  let remainingTokens = totalPromptBudget - estimateTokens(latestPrompt) - 40;
+  if (remainingTokens <= 180) {
+    return latestPrompt;
+  }
 
-  return `<conversation_history>\n${historyBlock}\n</conversation_history>\n\n${latestPrompt}`;
+  const selectedTurns: string[] = [];
+  const recentCandidates = priorTurns.slice(-10);
+  let omittedCount = priorTurns.length - recentCandidates.length;
+
+  for (let i = recentCandidates.length - 1; i >= 0; i--) {
+    const m = recentCandidates[i];
+    const prefix = m.role === 'user' ? 'User' : 'Assistant';
+    const perTurnCap = Math.max(180, Math.floor(remainingTokens * 0.55));
+    const body = truncateTextToTokens(
+      m.content.trim(),
+      perTurnCap,
+      '... [trimmed]'
+    );
+    const entry = `${prefix}: ${body}`;
+    const entryTokens = estimateTokens(entry) + 4;
+    if (entryTokens > remainingTokens) {
+      omittedCount += i + 1;
+      break;
+    }
+    selectedTurns.unshift(entry);
+    remainingTokens -= entryTokens;
+  }
+
+  if (selectedTurns.length === 0) {
+    return latestPrompt;
+  }
+
+  const omittedNote =
+    omittedCount > 0 ? `[...已省略更早 ${omittedCount} 轮对话以控制上下文窗口...]\n\n` : '';
+  return `<conversation_history>\n${omittedNote}${selectedTurns.join('\n\n')}\n</conversation_history>\n\n${latestPrompt}`;
 }
 
 function extractPiMessageError(evt: Record<string, unknown>): string | undefined {
@@ -1083,6 +1336,62 @@ function extractPiMessageError(evt: Record<string, unknown>): string | undefined
   return undefined;
 }
 
+async function buildPiCliArgs(options: {
+  piCommand: string;
+  model: string;
+  piProvider?: string;
+  thinkingLevel: ThinkingOption;
+  enabledTools: ToolName[];
+  slimMode: boolean;
+  customInstruction?: string;
+}): Promise<string[]> {
+  const {
+    piCommand,
+    model,
+    piProvider,
+    thinkingLevel,
+    enabledTools,
+    slimMode,
+    customInstruction,
+  } = options;
+
+  const caps = await getPiCapabilities(piCommand);
+  const cliArgs = ['--mode', 'rpc'];
+
+  if (piProvider && model) {
+    cliArgs.push('--model', `${piProvider}/${model}`);
+  } else if (model) {
+    cliArgs.push('--model', model);
+  }
+  cliArgs.push('--thinking', thinkingLevel.toLowerCase());
+
+  if (enabledTools.length > 0) {
+    cliArgs.push('--tools', enabledTools.join(','));
+  } else {
+    cliArgs.push('--no-tools');
+  }
+
+  if (caps.has('--no-session')) {
+    cliArgs.push('--no-session');
+  }
+
+  if (slimMode) {
+    if (caps.has('--no-extensions')) cliArgs.push('--no-extensions');
+    if (caps.has('--no-skills')) cliArgs.push('--no-skills');
+    if (caps.has('--no-prompt-templates')) cliArgs.push('--no-prompt-templates');
+    if (caps.has('--no-themes')) cliArgs.push('--no-themes');
+    if (caps.has('--system-prompt')) {
+      cliArgs.push('--system-prompt', buildCompactPiSystemPrompt(enabledTools, customInstruction));
+    } else if (customInstruction?.trim() && caps.has('--append-system-prompt')) {
+      cliArgs.push('--append-system-prompt', customInstruction.trim());
+    }
+  } else if (customInstruction?.trim()) {
+    cliArgs.push('--append-system-prompt', customInstruction.trim());
+  }
+
+  return cliArgs;
+}
+
 async function runPiRpcStream(params: AgentRunParams): Promise<void> {
   const {
     messages,
@@ -1090,33 +1399,33 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
     thinkingLevel,
     piCommand = 'pi',
     piProvider,
+    piSlimMode = true,
+    contextBudget = 0,
     enabledTools,
     customInstruction,
     signal,
     emit,
   } = params;
 
-  const promptText = buildPiPromptText(messages);
+  const promptText = buildPiPromptText(messages, {
+    enabledTools,
+    contextBudget,
+    slimMode: piSlimMode,
+  });
   if (!promptText) {
     emit('done', { aborted: false });
     return;
   }
 
-  const cliArgs = ['--mode', 'rpc'];
-  if (piProvider && model) {
-    cliArgs.push('--model', `${piProvider}/${model}`);
-  } else if (model) {
-    cliArgs.push('--model', model);
-  }
-  cliArgs.push('--thinking', thinkingLevel.toLowerCase());
-  if (enabledTools.length > 0) {
-    cliArgs.push('--tools', enabledTools.join(','));
-  } else {
-    cliArgs.push('--no-tools');
-  }
-  if (customInstruction?.trim()) {
-    cliArgs.push('--append-system-prompt', customInstruction.trim());
-  }
+  const cliArgs = await buildPiCliArgs({
+    piCommand,
+    model,
+    piProvider,
+    thinkingLevel,
+    enabledTools,
+    slimMode: piSlimMode,
+    customInstruction,
+  });
 
   const piPath = await resolveExecutablePath(piCommand);
   const fullCommand = formatPiCommand(piCommand, cliArgs);
@@ -1436,6 +1745,8 @@ export interface EngineTestParams {
   baseUrl?: string;
   piCommand?: string;
   piProvider?: string;
+  piSlimMode?: boolean;
+  contextBudget?: number;
   enabledTools?: ToolName[];
 }
 
@@ -1448,6 +1759,7 @@ export async function testEngineConnection(params: EngineTestParams): Promise<En
     baseUrl = 'http://localhost:11434/v1',
     piCommand = 'pi',
     piProvider,
+    piSlimMode = true,
     enabledTools = [],
   } = params;
 
@@ -1531,18 +1843,14 @@ export async function testEngineConnection(params: EngineTestParams): Promise<En
 
     // pi-rpc test
     const piPath = await resolveExecutablePath(piCommand);
-    const cliArgs = ['--mode', 'rpc'];
-    if (enabledTools.length > 0) {
-      cliArgs.push('--tools', enabledTools.join(','));
-    } else {
-      cliArgs.push('--no-tools');
-    }
-    cliArgs.push('--thinking', thinkingLevel.toLowerCase());
-    if (piProvider && model) {
-      cliArgs.push('--model', `${piProvider}/${model}`);
-    } else if (model) {
-      cliArgs.push('--model', model);
-    }
+    const cliArgs = await buildPiCliArgs({
+      piCommand,
+      model,
+      piProvider,
+      thinkingLevel,
+      enabledTools,
+      slimMode: piSlimMode,
+    });
     const fullCommand = formatPiCommand(piCommand, cliArgs);
 
     const piResult = await new Promise<{

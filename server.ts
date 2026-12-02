@@ -347,6 +347,8 @@ app.post('/api/engines/test', async (req, res) => {
     baseUrl,
     piCommand,
     piProvider,
+    piSlimMode,
+    contextBudget,
     enabledTools,
   } = req.body as {
     engine?: EngineMode;
@@ -355,6 +357,8 @@ app.post('/api/engines/test', async (req, res) => {
     baseUrl?: string;
     piCommand?: string;
     piProvider?: string;
+    piSlimMode?: boolean;
+    contextBudget?: number;
     enabledTools?: ToolName[];
   };
 
@@ -365,6 +369,8 @@ app.post('/api/engines/test', async (req, res) => {
     baseUrl,
     piCommand,
     piProvider,
+    piSlimMode,
+    contextBudget,
     enabledTools,
   });
   res.status(result.ok ? 200 : 400).json(result);
@@ -392,6 +398,8 @@ app.post('/api/agent/stream', async (req, res) => {
     baseUrl,
     piCommand,
     piProvider,
+    piSlimMode,
+    contextBudget,
     enabledTools = ['read', 'write', 'edit', 'bash', 'grep', 'find', 'ls'],
     customInstruction,
   } = req.body as {
@@ -404,6 +412,8 @@ app.post('/api/agent/stream', async (req, res) => {
     baseUrl?: string;
     piCommand?: string;
     piProvider?: string;
+    piSlimMode?: boolean;
+    contextBudget?: number;
     enabledTools?: ToolName[];
     customInstruction?: string;
   };
@@ -445,6 +455,8 @@ app.post('/api/agent/stream', async (req, res) => {
       baseUrl,
       piCommand,
       piProvider,
+      piSlimMode,
+      contextBudget,
       enabledTools,
       customInstruction,
       signal: controller.signal,

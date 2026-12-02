@@ -14,6 +14,8 @@ export interface ModelSettings {
   baseUrl: string;
   piCommand: string;
   piProvider: string;
+  piSlimMode?: boolean;
+  contextBudget?: number;
 }
 
 export interface EngineStatus {
@@ -92,6 +94,8 @@ export interface SessionRecord {
   baseUrl?: string;
   piCommand?: string;
   piProvider?: string;
+  piSlimMode?: boolean;
+  contextBudget?: number;
   enabledTools: ToolName[];
   messages: ChatMessage[];
 }

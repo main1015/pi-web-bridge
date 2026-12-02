@@ -32,6 +32,7 @@ import type {
 } from './types/pi';
 
 const ALL_TOOLS: ToolName[] = ['read', 'write', 'edit', 'bash', 'grep', 'find', 'ls'];
+const COMPACT_TOOLS: ToolName[] = ['read', 'edit', 'bash'];
 const READONLY_TOOLS: ToolName[] = ['read', 'grep', 'find', 'ls'];
 
 const DEFAULT_MODEL_SETTINGS: ModelSettings = {
@@ -42,6 +43,8 @@ const DEFAULT_MODEL_SETTINGS: ModelSettings = {
   baseUrl: 'http://localhost:11434/v1',
   piCommand: 'pi',
   piProvider: '',
+  piSlimMode: true,
+  contextBudget: 0,
 };
 
 function loadSavedModelSettings(): ModelSettings {
@@ -390,6 +393,8 @@ export default function App() {
         baseUrl: next.baseUrl,
         piCommand: next.piCommand,
         piProvider: next.piProvider,
+        piSlimMode: next.piSlimMode,
+        contextBudget: next.contextBudget,
       }));
       return next;
     });
@@ -537,7 +542,8 @@ export default function App() {
   }, [isStreaming, handleAbort]);
 
   const runAgentTurn = useCallback(
-    async (sessionSnapshot: SessionRecord) => {
+    async (sessionSnapshot: SessionRecord, overrideSettings?: ModelSettings) => {
+      const effectiveSettings = overrideSettings ?? modelSettings;
       setIsStreaming(true);
       setErrorBanner(null);
 
@@ -554,8 +560,8 @@ export default function App() {
         thinking: '',
         toolCalls: [],
         timestamp: Date.now(),
-        model: modelSettings.model,
-        engine: modelSettings.engine,
+        model: effectiveSettings.model,
+        engine: effectiveSettings.engine,
       };
 
       const messagesWithPlaceholder = [...sessionSnapshot.messages, initialAssistant];
@@ -586,14 +592,16 @@ export default function App() {
           signal: controller.signal,
           body: JSON.stringify({
             runId,
-            engine: modelSettings.engine,
+            engine: effectiveSettings.engine,
             messages: sessionSnapshot.messages,
-            model: modelSettings.model,
-            thinkingLevel: modelSettings.thinkingLevel,
-            maxSteps: modelSettings.maxSteps,
-            baseUrl: modelSettings.baseUrl,
-            piCommand: modelSettings.piCommand,
-            piProvider: modelSettings.piProvider,
+            model: effectiveSettings.model,
+            thinkingLevel: effectiveSettings.thinkingLevel,
+            maxSteps: effectiveSettings.maxSteps,
+            baseUrl: effectiveSettings.baseUrl,
+            piCommand: effectiveSettings.piCommand,
+            piProvider: effectiveSettings.piProvider,
+            piSlimMode: effectiveSettings.piSlimMode ?? true,
+            contextBudget: effectiveSettings.contextBudget ?? 0,
             enabledTools: sessionSnapshot.enabledTools,
             customInstruction: customInstruction.trim() || undefined,
           }),
@@ -1007,13 +1015,74 @@ export default function App() {
     });
   }, []);
 
-  const handleApplyToolPreset = useCallback((preset: 'full' | 'readonly' | 'chat') => {
-    setActiveSession((prev) => ({
-      ...prev,
-      enabledTools:
-        preset === 'full' ? [...ALL_TOOLS] : preset === 'readonly' ? [...READONLY_TOOLS] : [],
-    }));
-  }, []);
+  const handleApplyToolPreset = useCallback(
+    (preset: 'full' | 'compact' | 'readonly' | 'chat') => {
+      setActiveSession((prev) => ({
+        ...prev,
+        enabledTools:
+          preset === 'full'
+            ? [...ALL_TOOLS]
+            : preset === 'compact'
+            ? [...COMPACT_TOOLS]
+            : preset === 'readonly'
+            ? [...READONLY_TOOLS]
+            : [],
+      }));
+    },
+    []
+  );
+
+  const detectedContextLimit = (() => {
+    if (!errorBanner) return null;
+    if (
+      !/exceed_context_size_error|n_ctx|context_length_exceeded|exceeds the available context size|maximum context length/i.test(
+        errorBanner
+      )
+    ) {
+      return null;
+    }
+    const match =
+      /"n_ctx"\s*:\s*(\d+)/i.exec(errorBanner) ||
+      /available context size\s*\(\s*(\d+)\s*tokens/i.exec(errorBanner) ||
+      /maximum context length is\s*(\d+)/i.exec(errorBanner);
+    return match ? Number(match[1]) : 8192;
+  })();
+
+  const handleRetryWithCompactBudget = useCallback(
+    async (targetBudget: number, useCompactTools: boolean) => {
+      if (isStreaming) return;
+      const nextSettings: ModelSettings = {
+        ...modelSettings,
+        piSlimMode: true,
+        contextBudget: targetBudget,
+        thinkingLevel: modelSettings.thinkingLevel === 'HIGH' ? 'LOW' : modelSettings.thinkingLevel,
+      };
+      handleChangeModelSettings(nextSettings);
+
+      // Strip trailing empty assistant placeholder(s) before retrying
+      const cleanedMessages = [...activeSession.messages];
+      while (
+        cleanedMessages.length > 0 &&
+        cleanedMessages[cleanedMessages.length - 1].role === 'assistant' &&
+        !cleanedMessages[cleanedMessages.length - 1].content.trim() &&
+        !(cleanedMessages[cleanedMessages.length - 1].toolCalls?.length)
+      ) {
+        cleanedMessages.pop();
+      }
+      if (cleanedMessages.length === 0) return;
+
+      const nextSession: SessionRecord = {
+        ...activeSession,
+        ...nextSettings,
+        enabledTools: useCompactTools ? [...COMPACT_TOOLS] : activeSession.enabledTools,
+        messages: cleanedMessages,
+        updatedAt: Date.now(),
+      };
+      setActiveSession(nextSession);
+      await runAgentTurn(nextSession, nextSettings);
+    },
+    [activeSession, handleChangeModelSettings, isStreaming, modelSettings, runAgentTurn]
+  );
 
   return (
     <div className="h-screen w-screen flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 overflow-hidden">
@@ -1302,8 +1371,33 @@ export default function App() {
               {errorBanner && (
                 <div className="flex items-start gap-2.5 p-3.5 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-xs text-red-700 dark:text-red-300">
                   <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                  <div className="flex-1 whitespace-pre-wrap break-words leading-relaxed">
-                    {errorBanner}
+                  <div className="flex-1 min-w-0 space-y-2.5">
+                    <div className="whitespace-pre-wrap break-words leading-relaxed">
+                      {errorBanner}
+                    </div>
+                    {detectedContextLimit !== null && (
+                      <div className="flex flex-wrap items-center gap-2 pt-1.5 border-t border-red-200/70 dark:border-red-900/50">
+                        <span className="text-[11px] opacity-90">
+                          可在当前 {detectedContextLimit} 上下文内自动适配：
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void handleRetryWithCompactBudget(detectedContextLimit, false)}
+                          className="px-2.5 py-1 rounded-md bg-red-700 text-white hover:bg-red-800 dark:bg-red-600 dark:hover:bg-red-500 text-[11px] font-medium transition-colors"
+                        >
+                          启用 {detectedContextLimit} 精简预算并重试
+                        </button>
+                        {activeSession.enabledTools.length > 3 && (
+                          <button
+                            type="button"
+                            onClick={() => void handleRetryWithCompactBudget(detectedContextLimit, true)}
+                            className="px-2.5 py-1 rounded-md border border-red-300 dark:border-red-800 bg-white/80 dark:bg-slate-900/70 text-red-800 dark:text-red-200 hover:bg-white dark:hover:bg-slate-900 text-[11px] font-medium transition-colors"
+                          >
+                            精简为 3 工具代理并重试
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </div>
               )}
