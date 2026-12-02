@@ -11,11 +11,13 @@ import {
 } from '@google/genai';
 import type {
   ChatMessage,
+  DecomposedStep,
   DiffLine,
   EngineMode,
   EngineStatus,
   EngineTestResult,
   EngineTrace,
+  ExecutionMode,
   ThinkingOption,
   ToolName,
 } from '../src/types/pi.ts';
@@ -26,6 +28,7 @@ import {
   grepWorkspace,
   listWorkspaceDir,
   readWorkspaceFile,
+  resolveSafePath,
   runWorkspaceBash,
   writeWorkspaceFile,
 } from './workspace.ts';
@@ -707,6 +710,7 @@ export async function detectEnginesStatus(piCommand = 'pi'): Promise<EngineStatu
 
 export interface AgentRunParams {
   engine?: EngineMode;
+  executionMode?: ExecutionMode;
   messages: ChatMessage[];
   model: string;
   thinkingLevel: ThinkingOption;
@@ -718,6 +722,7 @@ export interface AgentRunParams {
   contextBudget?: number;
   enabledTools: ToolName[];
   customInstruction?: string;
+  systemPromptOverride?: string;
   signal: AbortSignal;
   emit: (event: string, data: unknown) => void;
 }
@@ -986,10 +991,11 @@ async function runOpenAICompatStream(params: AgentRunParams): Promise<void> {
   }
 
   const hasReadTool = enabledTools.includes('read');
-  const systemText =
-    contextBudget > 0 && contextBudget <= 16384
-      ? buildCompactPiSystemPrompt(enabledTools, customInstruction)
-      : buildSystemInstruction(enabledTools, customInstruction);
+  const systemText = params.systemPromptOverride
+    ? params.systemPromptOverride
+    : contextBudget > 0 && contextBudget <= 16384
+    ? buildCompactPiSystemPrompt(enabledTools, customInstruction)
+    : buildSystemInstruction(enabledTools, customInstruction);
   const maxAttachmentTokens =
     contextBudget > 0
       ? Math.max(400, Math.floor(contextBudget * 0.28))
@@ -1344,6 +1350,7 @@ async function buildPiCliArgs(options: {
   enabledTools: ToolName[];
   slimMode: boolean;
   customInstruction?: string;
+  systemPromptOverride?: string;
 }): Promise<string[]> {
   const {
     piCommand,
@@ -1353,6 +1360,7 @@ async function buildPiCliArgs(options: {
     enabledTools,
     slimMode,
     customInstruction,
+    systemPromptOverride,
   } = options;
 
   const caps = await getPiCapabilities(piCommand);
@@ -1375,13 +1383,16 @@ async function buildPiCliArgs(options: {
     cliArgs.push('--no-session');
   }
 
-  if (slimMode) {
+  if (slimMode || systemPromptOverride) {
     if (caps.has('--no-extensions')) cliArgs.push('--no-extensions');
     if (caps.has('--no-skills')) cliArgs.push('--no-skills');
     if (caps.has('--no-prompt-templates')) cliArgs.push('--no-prompt-templates');
     if (caps.has('--no-themes')) cliArgs.push('--no-themes');
     if (caps.has('--system-prompt')) {
-      cliArgs.push('--system-prompt', buildCompactPiSystemPrompt(enabledTools, customInstruction));
+      cliArgs.push(
+        '--system-prompt',
+        systemPromptOverride || buildCompactPiSystemPrompt(enabledTools, customInstruction)
+      );
     } else if (customInstruction?.trim() && caps.has('--append-system-prompt')) {
       cliArgs.push('--append-system-prompt', customInstruction.trim());
     }
@@ -1403,6 +1414,7 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
     contextBudget = 0,
     enabledTools,
     customInstruction,
+    systemPromptOverride,
     signal,
     emit,
   } = params;
@@ -1425,6 +1437,7 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
     enabledTools,
     slimMode: piSlimMode,
     customInstruction,
+    systemPromptOverride,
   });
 
   const piPath = await resolveExecutablePath(piCommand);
@@ -1725,7 +1738,7 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
   });
 }
 
-export async function runAgentStream(params: AgentRunParams): Promise<void> {
+async function runSingleEngineStream(params: AgentRunParams): Promise<void> {
   const engine = params.engine || 'gemini';
   if (engine === 'openai-compat') {
     await runOpenAICompatStream(params);
@@ -1736,6 +1749,690 @@ export async function runAgentStream(params: AgentRunParams): Promise<void> {
     return;
   }
   await runGeminiAgentStream(params);
+}
+
+interface SubTurnResult {
+  text: string;
+  thinking: string;
+  error?: string;
+  trace?: EngineTrace;
+  inputTokens: number;
+  outputTokens: number;
+  aborted: boolean;
+}
+
+async function runIsolatedSubTurn(
+  baseParams: AgentRunParams,
+  opts: {
+    prompt: string;
+    systemPrompt: string;
+    tools: ToolName[];
+    thinkingLevel: ThinkingOption;
+    streamTextToClient?: boolean;
+    streamThinkingToClient?: boolean;
+    forwardToolsToClient?: boolean;
+  }
+): Promise<SubTurnResult> {
+  let text = '';
+  let thinking = '';
+  let error: string | undefined;
+  let trace: EngineTrace | undefined;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let aborted = false;
+
+  const subEmit = (event: string, data: unknown) => {
+    const payload = (data ?? {}) as Record<string, unknown>;
+    if (event === 'text_delta') {
+      const delta = String(payload.text ?? '');
+      text += delta;
+      if (opts.streamTextToClient) {
+        baseParams.emit('text_delta', { text: delta });
+      }
+    } else if (event === 'thought_delta') {
+      const delta = String(payload.text ?? '');
+      thinking += delta;
+      if (opts.streamThinkingToClient) {
+        baseParams.emit('thought_delta', { text: delta });
+      }
+    } else if (event === 'engine_trace') {
+      trace = payload as unknown as EngineTrace;
+    } else if (event === 'error') {
+      error = String(payload.message ?? 'Sub-step failed');
+    } else if (event === 'turn_done') {
+      const usage = payload.usage as { inputTokens?: number; outputTokens?: number } | undefined;
+      if (usage) {
+        inputTokens = usage.inputTokens ?? inputTokens;
+        outputTokens = usage.outputTokens ?? outputTokens;
+      }
+    } else if (event === 'done') {
+      if (payload.aborted) aborted = true;
+    } else if (
+      opts.forwardToolsToClient &&
+      (event === 'tool_start' || event === 'tool_end' || event === 'workspace_changed')
+    ) {
+      baseParams.emit(event, data);
+    }
+  };
+
+  const subMessage: ChatMessage = {
+    id: `sub_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    role: 'user',
+    content: opts.prompt,
+    timestamp: Date.now(),
+  };
+
+  try {
+    await runSingleEngineStream({
+      ...baseParams,
+      executionMode: 'single',
+      messages: [subMessage],
+      thinkingLevel: opts.thinkingLevel,
+      piSlimMode: true,
+      enabledTools: opts.tools,
+      systemPromptOverride: opts.systemPrompt,
+      emit: subEmit,
+    });
+  } catch (err) {
+    error = err instanceof Error ? err.message : String(err);
+  }
+
+  return {
+    text: text.trim(),
+    thinking: thinking.trim(),
+    error,
+    trace,
+    inputTokens,
+    outputTokens,
+    aborted,
+  };
+}
+
+interface PlannedSubTask {
+  id: string;
+  title: string;
+  kind: 'inspect' | 'execute';
+  action: 'chunk' | 'inspect_file' | 'grep' | 'list_dir' | 'execute';
+  path?: string;
+  startLine?: number;
+  lines?: number;
+  pattern?: string;
+  instruction: string;
+  tools?: ToolName[];
+}
+
+function extractMentionedWorkspaceFiles(text: string): string[] {
+  const candidates = text.match(/[\w./-]+\.(?:py|ts|tsx|js|jsx|mjs|cjs|json|md|yml|yaml|sh|go|rs|java|cpp|c|h|css|html|sql)\b/g);
+  if (!candidates) return [];
+  const valid: string[] = [];
+  for (const raw of candidates) {
+    if (valid.includes(raw)) continue;
+    try {
+      const abs = resolveSafePath(raw);
+      if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+        valid.push(raw);
+      }
+    } catch {
+      // ignore invalid path
+    }
+    if (valid.length >= 3) break;
+  }
+  return valid;
+}
+
+function parseJsonObjectFromText(raw: string): Record<string, unknown> | null {
+  const cleaned = raw.trim();
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(cleaned);
+  const candidate = fenced ? fenced[1].trim() : cleaned;
+  const start = candidate.indexOf('{');
+  const end = candidate.lastIndexOf('}');
+  if (start === -1 || end <= start) return null;
+  try {
+    return JSON.parse(candidate.slice(start, end + 1)) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
+  const { messages, enabledTools, contextBudget = 0, customInstruction, signal, emit } = params;
+
+  let latestUserIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === 'user') {
+      latestUserIdx = i;
+      break;
+    }
+  }
+  if (latestUserIdx === -1) {
+    emit('done', { aborted: false });
+    return;
+  }
+
+  const latestUserMsg = messages[latestUserIdx];
+  let userGoal = latestUserMsg.content.trim();
+  const targetFiles = [...(latestUserMsg.attachedFiles ?? [])];
+
+  // If user sends a short follow-up like "在看看", inherit attached files & context from prior user turn
+  if (userGoal.length <= 36) {
+    for (let i = latestUserIdx - 1; i >= 0; i--) {
+      if (messages[i].role === 'user') {
+        const prevUser = messages[i];
+        if (targetFiles.length === 0 && prevUser.attachedFiles?.length) {
+          for (const f of prevUser.attachedFiles) {
+            if (!targetFiles.includes(f)) targetFiles.push(f);
+          }
+        }
+        if (prevUser.content.trim()) {
+          userGoal = `${prevUser.content.trim()}\n（用户追问：${userGoal}）`;
+        }
+        break;
+      }
+    }
+  }
+
+  for (const mentioned of extractMentionedWorkspaceFiles(userGoal)) {
+    if (!targetFiles.includes(mentioned)) {
+      targetFiles.push(mentioned);
+    }
+  }
+
+  // Fast-path trivial non-workspace chat directly
+  const isWorkspaceTask =
+    targetFiles.length > 0 ||
+    userGoal.length > 48 ||
+    /(?:代码|文件|目录|项目|仓库|修改|重构|分析|审查|测试|报错|接口|服务|脚本|怎么改|方案|bug|fix|test|web|api|refactor|review)/i.test(
+      userGoal
+    );
+
+  if (!isWorkspaceTask) {
+    await runSingleEngineStream(params);
+    return;
+  }
+
+  const effectiveBudget = contextBudget > 0 ? contextBudget : 8192;
+  const maxChunkLines = effectiveBudget <= 8192 ? 85 : effectiveBudget <= 16384 ? 130 : 180;
+  const maxChunkTokens = effectiveBudget <= 8192 ? 1050 : effectiveBudget <= 16384 ? 1700 : 2500;
+  const intermediateThinking: ThinkingOption = effectiveBudget <= 16384 ? 'LOW' : params.thinkingLevel;
+  const synthThinking: ThinkingOption =
+    effectiveBudget <= 8192 && params.thinkingLevel === 'HIGH' ? 'MEDIUM' : params.thinkingLevel;
+
+  let subRunsCount = 0;
+  let totalInTok = 0;
+  let totalOutTok = 0;
+  const collectedPids: number[] = [];
+  let lastTrace: EngineTrace | undefined;
+
+  const trackSubResult = (res: SubTurnResult) => {
+    subRunsCount++;
+    totalInTok += res.inputTokens;
+    totalOutTok += res.outputTokens;
+    if (res.trace) {
+      lastTrace = res.trace;
+      if (res.trace.pid && !collectedPids.includes(res.trace.pid)) {
+        collectedPids.push(res.trace.pid);
+      }
+    }
+    emit('engine_trace', {
+      engine: params.engine || 'gemini',
+      command: lastTrace?.command,
+      pid: collectedPids[collectedPids.length - 1],
+      piPath: lastTrace?.piPath,
+      resolvedModel: lastTrace?.resolvedModel || params.model,
+      cwd: WORKSPACE_ROOT,
+      rpcEvents: lastTrace?.rpcEvents,
+      subRunsCount,
+    } satisfies EngineTrace);
+  };
+
+  // Phase 1: Deterministic workspace snapshot & file chunk calculation (0 tokens)
+  const fileMetaList: Array<{ path: string; totalLines: number; size: number }> = [];
+  for (const f of targetFiles.slice(0, 3)) {
+    try {
+      const info = readWorkspaceFile(f, 1, 1);
+      fileMetaList.push({ path: f, totalLines: info.totalLines, size: info.size });
+    } catch {
+      // ignore missing file
+    }
+  }
+
+  let topDirEntries: string[] = [];
+  try {
+    topDirEntries = listWorkspaceDir('.').slice(0, 30);
+  } catch {
+    topDirEntries = [];
+  }
+
+  const steps: DecomposedStep[] = [
+    {
+      id: 'step_plan',
+      index: 1,
+      total: 2,
+      title: '拆解任务并划分上下文分片',
+      kind: 'plan',
+      status: 'running',
+    },
+  ];
+  const emitPlan = () => {
+    const total = steps.length;
+    for (let i = 0; i < steps.length; i++) {
+      steps[i].index = i + 1;
+      steps[i].total = total;
+    }
+    emit('plan_update', { steps: steps.map((s) => ({ ...s })) });
+  };
+  emitPlan();
+
+  // Run lightweight Planner (no tools, small prompt) to see if extra files / edits are needed
+  const planStart = Date.now();
+  const canModifyOrRun = enabledTools.some((t) => t === 'write' || t === 'edit' || t === 'bash');
+  const plannerPrompt = [
+    `User goal: ${truncateTextToTokens(userGoal, 360, '...')}`,
+    fileMetaList.length > 0
+      ? `Primary target files (will already be read in line chunks): ${fileMetaList
+          .map((f) => `${f.path} (${f.totalLines} lines)`)
+          .join(', ')}`
+      : 'Primary target files: none explicitly attached',
+    topDirEntries.length > 0
+      ? `Workspace top-level entries (${topDirEntries.length}): ${topDirEntries.join(', ')}`
+      : '',
+    `Enabled tools: ${enabledTools.join(', ') || 'none'}`,
+    '',
+    'Output ONLY a compact JSON object to plan up to 2 extra file slice reads or grep queries (if needed beyond primary target files) and up to 2 execute tasks (ONLY if user explicitly asked to modify files or run commands):',
+    '{"extraFiles":[{"path":"relative/path","startLine":1,"lines":70,"reason":"..."}],"grepQueries":[{"pattern":"keyword","path":"."}],"executeTasks":[{"title":"...","instruction":"...","tools":["read","edit","bash"]}]}',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const planRes = await runIsolatedSubTurn(params, {
+    prompt: plannerPrompt,
+    systemPrompt:
+      'You are a task decomposition planner for a strict 8K-context model. Return strictly valid compact JSON only.',
+    tools: [],
+    thinkingLevel: 'LOW',
+  });
+  trackSubResult(planRes);
+
+  if (signal.aborted || planRes.aborted) {
+    emit('done', { aborted: true });
+    return;
+  }
+
+  // Hard failure (e.g. binary missing / auth error) on first call -> abort early
+  if (planRes.error && !planRes.text) {
+    steps[0].status = 'error';
+    steps[0].summary = planRes.error;
+    steps[0].durationMs = Date.now() - planStart;
+    emitPlan();
+    emit('error', { message: planRes.error });
+    emit('done', { aborted: false });
+    return;
+  }
+
+  const parsedPlan = parseJsonObjectFromText(planRes.text) ?? {};
+
+  // Build executable sub-task queue
+  const subTasks: PlannedSubTask[] = [];
+
+  // 1) Deterministic bounded line chunks for each primary target file
+  for (const fm of fileMetaList) {
+    const total = Math.max(1, fm.totalLines);
+    const maxChunks = 5;
+    let offset = 1;
+    let chunkCount = 0;
+    while (offset <= total && chunkCount < maxChunks) {
+      const endLine = Math.min(total, offset + maxChunkLines - 1);
+      subTasks.push({
+        id: `chunk_${fm.path}_${offset}`,
+        title: `分片分析 ${fm.path} (${offset}-${endLine} 行 / 共 ${total} 行)`,
+        kind: 'inspect',
+        action: 'chunk',
+        path: fm.path,
+        startLine: offset,
+        lines: maxChunkLines,
+        instruction: `Analyze lines ${offset}-${endLine} of "${fm.path}" for the user goal. Extract concrete symbols, logic, dependencies, inputs/outputs, and required changes.`,
+      });
+      offset += maxChunkLines;
+      chunkCount++;
+    }
+    // If file is longer than 5 chunks, also sample the tail entry section
+    if (offset <= total) {
+      const tailStart = Math.max(offset, total - maxChunkLines + 1);
+      subTasks.push({
+        id: `chunk_${fm.path}_tail`,
+        title: `分片分析 ${fm.path} 末尾 (${tailStart}-${total} 行)`,
+        kind: 'inspect',
+        action: 'chunk',
+        path: fm.path,
+        startLine: tailStart,
+        lines: maxChunkLines,
+        instruction: `Analyze tail lines ${tailStart}-${total} of "${fm.path}" (entrypoints, CLI/main flow, exports).`,
+      });
+    }
+  }
+
+  // 2) Bounded extra file slices or grep queries suggested by Planner
+  const extraFiles = Array.isArray(parsedPlan.extraFiles) ? parsedPlan.extraFiles : [];
+  let addedExtras = 0;
+  for (const item of extraFiles) {
+    if (addedExtras >= 2) break;
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as { path?: unknown; startLine?: unknown; lines?: unknown; reason?: unknown };
+    const rel = typeof rec.path === 'string' ? rec.path.trim() : '';
+    if (!rel || fileMetaList.some((f) => f.path === rel)) continue;
+    try {
+      const abs = resolveSafePath(rel);
+      if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
+      const startLine = Math.max(1, Number(rec.startLine) || 1);
+      const lineCount = Math.min(maxChunkLines, Math.max(30, Number(rec.lines) || 70));
+      const reason = typeof rec.reason === 'string' && rec.reason.trim() ? rec.reason.trim() : '关联上下文';
+      subTasks.push({
+        id: `extra_${addedExtras}_${rel}`,
+        title: `检查关联文件 ${rel} (${startLine}-${startLine + lineCount - 1} 行)`,
+        kind: 'inspect',
+        action: 'inspect_file',
+        path: rel,
+        startLine,
+        lines: lineCount,
+        instruction: `Inspect lines ${startLine}-${startLine + lineCount - 1} of "${rel}" (${reason}) for relevance to the user goal.`,
+      });
+      addedExtras++;
+    } catch {
+      // ignore invalid path
+    }
+  }
+
+  const grepQueries = Array.isArray(parsedPlan.grepQueries) ? parsedPlan.grepQueries : [];
+  let addedGreps = 0;
+  for (const gq of grepQueries) {
+    if (addedGreps >= 2) break;
+    if (!gq || typeof gq !== 'object') continue;
+    const rec = gq as { pattern?: unknown; path?: unknown };
+    const pattern = typeof rec.pattern === 'string' ? rec.pattern.trim() : '';
+    if (!pattern) continue;
+    const targetPath = typeof rec.path === 'string' && rec.path.trim() ? rec.path.trim() : '.';
+    subTasks.push({
+      id: `grep_${addedGreps}`,
+      title: `检索关键词 "${pattern}" (${targetPath})`,
+      kind: 'inspect',
+      action: 'grep',
+      pattern,
+      path: targetPath,
+      instruction: `Analyze grep matches for "${pattern}" in "${targetPath}" relative to the user goal.`,
+    });
+    addedGreps++;
+  }
+
+  // Fallback if no file attached and planner returned no extra inspects
+  if (subTasks.length === 0 && topDirEntries.length > 0) {
+    subTasks.push({
+      id: 'dir_overview',
+      title: '梳理工作区结构与相关模块',
+      kind: 'inspect',
+      action: 'list_dir',
+      path: '.',
+      instruction: 'Identify which top-level directories/files relate to the user request.',
+    });
+  }
+
+  // 3) Optional execute tasks ONLY if user requested changes/run and write/edit/bash enabled
+  const rawExecTasks = canModifyOrRun && Array.isArray(parsedPlan.executeTasks) ? parsedPlan.executeTasks : [];
+  const wantsExecution = /(?:修改|改写|重构代码|新增|创建|写入|修复|运行|执行|测试|edit|write|create|fix|run|test)/i.test(
+    userGoal
+  ) && !/(?:方案|怎么修改|如何修改|建议|思路|plan|how to)/i.test(userGoal);
+
+  if (wantsExecution) {
+    let addedExec = 0;
+    for (const et of rawExecTasks) {
+      if (addedExec >= 2) break;
+      if (!et || typeof et !== 'object') continue;
+      const rec = et as { title?: unknown; instruction?: unknown; tools?: unknown };
+      const title = typeof rec.title === 'string' && rec.title.trim() ? rec.title.trim() : '执行代码修改或验证';
+      const instr = typeof rec.instruction === 'string' && rec.instruction.trim() ? rec.instruction.trim() : title;
+      const reqTools = Array.isArray(rec.tools)
+        ? (rec.tools.filter((t) => typeof t === 'string' && enabledTools.includes(t as ToolName)) as ToolName[])
+        : [];
+      const stepTools =
+        reqTools.length > 0
+          ? reqTools
+          : (['read', 'edit', 'write', 'bash'].filter((t) => enabledTools.includes(t as ToolName)) as ToolName[]);
+      subTasks.push({
+        id: `exec_${addedExec}`,
+        title,
+        kind: 'execute',
+        action: 'execute',
+        instruction: instr,
+        tools: stepTools,
+      });
+      addedExec++;
+    }
+  }
+
+  // Populate steps array
+  steps[0].status = 'done';
+  steps[0].durationMs = Date.now() - planStart;
+  steps[0].summary = `已拆分为 ${subTasks.length} 个独立微上下文子步骤 + 最终汇总`;
+
+  for (const task of subTasks) {
+    steps.push({
+      id: task.id,
+      index: steps.length + 1,
+      total: 0,
+      title: task.title,
+      kind: task.kind,
+      status: 'pending',
+    });
+  }
+  const synthStepId = 'step_synthesize';
+  steps.push({
+    id: synthStepId,
+    index: steps.length + 1,
+    total: 0,
+    title: '汇总各分步结论并生成完整回答',
+    kind: 'synthesize',
+    status: 'pending',
+  });
+  emitPlan();
+
+  // Phase 2: Execute each isolated micro-context sub-task
+  const findings: Array<{ title: string; summary: string }> = [];
+
+  for (const task of subTasks) {
+    if (signal.aborted) {
+      emit('done', { aborted: true });
+      return;
+    }
+
+    const uiStep = steps.find((s) => s.id === task.id)!;
+    uiStep.status = 'running';
+    emitPlan();
+    const stepStart = Date.now();
+
+    let subPrompt = '';
+    let subTools: ToolName[] = [];
+
+    if (task.action === 'chunk' || task.action === 'inspect_file') {
+      try {
+        const res = readWorkspaceFile(task.path!, task.startLine ?? 1, task.lines ?? maxChunkLines);
+        const boundedSlice = truncateTextToTokens(
+          res.numbered,
+          maxChunkTokens,
+          '... [chunk capped to fit context budget]'
+        );
+        subPrompt = [
+          `User Goal: ${truncateTextToTokens(userGoal, 220, '...')}`,
+          `Sub-task: ${task.instruction}`,
+          `<file_slice path="${task.path}" total_lines="${res.totalLines}">`,
+          boundedSlice,
+          '</file_slice>',
+          'Respond with concise, high-signal bullet points (<= 180 words) covering exact function/class names, parameters, behavior, and findings relevant to the user goal.',
+        ].join('\n\n');
+      } catch (err) {
+        uiStep.status = 'error';
+        uiStep.summary = err instanceof Error ? err.message : '读取分片失败';
+        uiStep.durationMs = Date.now() - stepStart;
+        emitPlan();
+        continue;
+      }
+    } else if (task.action === 'grep') {
+      try {
+        const matches = grepWorkspace(task.pattern!, task.path || '.').slice(0, 25);
+        const matchText =
+          matches.length > 0
+            ? truncateTextToTokens(matches.join('\n'), maxChunkTokens, '... [matches capped]')
+            : '(no matches found)';
+        subPrompt = [
+          `User Goal: ${truncateTextToTokens(userGoal, 220, '...')}`,
+          `Sub-task: ${task.instruction}`,
+          `<grep_results pattern="${task.pattern}" path="${task.path || '.'}">`,
+          matchText,
+          '</grep_results>',
+          'Summarize the relevant matches concisely (<= 150 words).',
+        ].join('\n\n');
+      } catch (err) {
+        uiStep.status = 'error';
+        uiStep.summary = err instanceof Error ? err.message : '检索失败';
+        uiStep.durationMs = Date.now() - stepStart;
+        emitPlan();
+        continue;
+      }
+    } else if (task.action === 'list_dir') {
+      subPrompt = [
+        `User Goal: ${truncateTextToTokens(userGoal, 240, '...')}`,
+        `Workspace top-level entries:\n${topDirEntries.join('\n')}`,
+        'Summarize how to approach this workspace for the user goal concisely.',
+      ].join('\n\n');
+    } else {
+      // Execute task (isolated fresh context with minimal required tools + findings summary)
+      subTools = task.tools && task.tools.length > 0 ? task.tools : [];
+      const compactFindings = truncateTextToTokens(
+        findings.map((f, idx) => `${idx + 1}. [${f.title}]\n${f.summary}`).join('\n\n'),
+        Math.max(400, Math.floor(effectiveBudget * 0.25)),
+        '... [earlier findings trimmed]'
+      );
+      subPrompt = [
+        `User Goal: ${truncateTextToTokens(userGoal, 260, '...')}`,
+        compactFindings ? `Prior Findings:\n${compactFindings}` : '',
+        `Execution Sub-task: ${task.instruction}`,
+        'If using `read`, always pass small offset and limit<=80 so you never exceed context limits. Perform the action and summarize the outcome concisely.',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+    }
+
+    const estTok = estimateTokens(subPrompt) + 80 + subTools.length * 200;
+    uiStep.estimatedTokens = estTok;
+    emitPlan();
+
+    const subRes = await runIsolatedSubTurn(params, {
+      prompt: subPrompt,
+      systemPrompt:
+        subTools.length > 0
+          ? buildCompactPiSystemPrompt(subTools, customInstruction)
+          : 'You are a focused code-analysis sub-agent. Analyze ONLY the provided snippet concisely and accurately. Do not invent unseen code.',
+      tools: subTools,
+      thinkingLevel: intermediateThinking,
+      forwardToolsToClient: task.kind === 'execute',
+    });
+    trackSubResult(subRes);
+
+    if (signal.aborted || subRes.aborted) {
+      emit('done', { aborted: true });
+      return;
+    }
+
+    uiStep.durationMs = Date.now() - stepStart;
+    if (subRes.error && !subRes.text) {
+      uiStep.status = 'error';
+      uiStep.summary = subRes.error;
+      findings.push({ title: task.title, summary: `[Step failed: ${subRes.error}]` });
+    } else {
+      uiStep.status = 'done';
+      const clippedSummary = truncateTextToTokens(subRes.text || '(无输出)', 260, '...');
+      uiStep.summary = clippedSummary;
+      findings.push({ title: task.title, summary: clippedSummary });
+    }
+    emitPlan();
+  }
+
+  // Phase 3: Final Synthesis in a clean isolated context (--no-tools)
+  if (signal.aborted) {
+    emit('done', { aborted: true });
+    return;
+  }
+
+  const synthStep = steps.find((s) => s.id === synthStepId)!;
+  synthStep.status = 'running';
+  emitPlan();
+  const synthStart = Date.now();
+
+  const synthFindingBudget = Math.max(900, Math.floor(effectiveBudget * 0.45));
+  const perFindingCap = Math.max(150, Math.floor(synthFindingBudget / Math.max(1, findings.length)));
+  const findingsText = findings
+    .map(
+      (f, idx) =>
+        `### Step ${idx + 1}: ${f.title}\n${truncateTextToTokens(f.summary, perFindingCap, '...')}`
+    )
+    .join('\n\n');
+
+  const synthPrompt = [
+    `User Request:\n${truncateTextToTokens(userGoal, 360, '...')}`,
+    findingsText
+      ? `Distilled Findings from Multi-Step Inspection:\n${truncateTextToTokens(
+          findingsText,
+          synthFindingBudget,
+          '... [findings capped]'
+        )}`
+      : '',
+    customInstruction?.trim() ? `Additional Workspace Rules:\n${customInstruction.trim()}` : '',
+    'Now synthesize all verified findings into a clear, actionable, well-structured final response in the same language as the user. Base every file/function reference strictly on the findings above.',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  synthStep.estimatedTokens = estimateTokens(synthPrompt) + 80;
+  emitPlan();
+
+  const synthRes = await runIsolatedSubTurn(params, {
+    prompt: synthPrompt,
+    systemPrompt:
+      'You are Pi. Synthesize the multi-step analysis findings into a clear, accurate, actionable final response for the user.',
+    tools: [],
+    thinkingLevel: synthThinking,
+    streamTextToClient: true,
+    streamThinkingToClient: true,
+  });
+  trackSubResult(synthRes);
+
+  synthStep.durationMs = Date.now() - synthStart;
+  if (synthRes.error && !synthRes.text) {
+    synthStep.status = 'error';
+    synthStep.summary = synthRes.error;
+    emitPlan();
+    emit('error', { message: synthRes.error });
+  } else {
+    synthStep.status = 'done';
+    synthStep.summary = `已输出最终回答（共 ${subRunsCount} 次独立微上下文调用）`;
+    emitPlan();
+  }
+
+  emit('turn_done', {
+    usage: {
+      inputTokens: totalInTok,
+      outputTokens: totalOutTok,
+    },
+  });
+  emit('done', { aborted: signal.aborted || synthRes.aborted });
+}
+
+export async function runAgentStream(params: AgentRunParams): Promise<void> {
+  const mode =
+    params.executionMode ?? ((params.engine || 'gemini') === 'gemini' ? 'single' : 'decomposed');
+  if (mode === 'decomposed') {
+    await runDecomposedAgentStream(params);
+    return;
+  }
+  await runSingleEngineStream(params);
 }
 
 export interface EngineTestParams {

@@ -20,6 +20,7 @@ import type {
   EngineMode,
   EngineStatus,
   EngineTestResult,
+  ExecutionMode,
   ModelSettings,
   ShellHistoryEntry,
   ThinkingOption,
@@ -200,7 +201,11 @@ export function InspectorPanel({
         : engine === 'openai-compat'
         ? 'qwen2.5-coder:14b'
         : 'claude-sonnet-4-5';
-    onChangeModelSettings({ engine, model: defaultModel });
+    onChangeModelSettings({
+      engine,
+      model: defaultModel,
+      executionMode: engine === 'gemini' ? 'single' : 'decomposed',
+    });
   };
 
   const handleTestConnection = async () => {
@@ -766,6 +771,43 @@ export function InspectorPanel({
               </p>
             </div>
           )}
+
+          {/* Execution Mode: Decomposed Multi-Step vs Single Turn */}
+          <div>
+            <div className="text-xs font-semibold text-slate-800 dark:text-slate-200 mb-1.5">
+              任务执行策略 (Execution Mode)
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              {(
+                [
+                  { id: 'decomposed', label: '多步拆解 (推荐)' },
+                  { id: 'single', label: '标准单轮' },
+                ] as Array<{ id: ExecutionMode; label: string }>
+              ).map((opt) => {
+                const effectiveMode: ExecutionMode =
+                  modelSettings.executionMode ??
+                  (modelSettings.engine === 'gemini' ? 'single' : 'decomposed');
+                const active = effectiveMode === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => onChangeModelSettings({ executionMode: opt.id })}
+                    className={`px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors ${
+                      active
+                        ? 'border-slate-900 bg-slate-900 text-white dark:border-slate-100 dark:bg-slate-100 dark:text-slate-950'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5 leading-relaxed">
+              「多步拆解」会将大文件拆分成小行分片、在独立微上下文中逐段分析并最后汇总，避免因单次 <code className="font-mono">read</code> 整个大文件导致 8K 上下文溢出。
+            </p>
+          </div>
 
           {/* Thinking Level */}
           <div>

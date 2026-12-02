@@ -1,9 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
   AlertTriangle,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
+  CircleDashed,
   FileCode2,
+  GitBranch,
   Loader2,
   Moon,
   PanelLeft,
@@ -19,8 +23,10 @@ import { Sidebar } from './components/Sidebar';
 import { ToolCallBlock } from './components/ToolCallBlock';
 import type {
   ChatMessage,
+  DecomposedStep,
   EngineStatus,
   EngineTrace,
+  ExecutionMode,
   ModelSettings,
   SessionRecord,
   SessionSummary,
@@ -124,6 +130,99 @@ function ThoughtSection({ thinking, streaming }: { thinking: string; streaming: 
   );
 }
 
+function DecomposedStepsPanel({ steps }: { steps: DecomposedStep[] }) {
+  const [open, setOpen] = useState(true);
+  const [expandedStepId, setExpandedStepId] = useState<string | null>(null);
+  const doneCount = steps.filter((s) => s.status === 'done').length;
+  const activeStep = steps.find((s) => s.status === 'running');
+
+  return (
+    <div className="mb-2 border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-slate-900/60 overflow-hidden">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="w-full flex items-center justify-between gap-2 px-3 py-2 text-xs text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-900 transition-colors"
+      >
+        <span className="inline-flex items-center gap-2 min-w-0">
+          {open ? (
+            <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+          ) : (
+            <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+          )}
+          <GitBranch className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+          <span className="font-medium truncate">
+            {activeStep
+              ? `多步拆解执行 (${doneCount}/${steps.length}) · ${activeStep.title}`
+              : `多步拆解完成 (${doneCount}/${steps.length} 步)`}
+          </span>
+        </span>
+        <span className="text-[11px] font-mono tabular-nums text-slate-400 dark:text-slate-500 shrink-0">
+          独立微上下文
+        </span>
+      </button>
+
+      {open && (
+        <div className="border-t border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800/80">
+          {steps.map((step) => {
+            const isExpanded = expandedStepId === step.id;
+            return (
+              <div key={step.id} className="text-xs">
+                <button
+                  type="button"
+                  onClick={() =>
+                    step.summary ? setExpandedStepId(isExpanded ? null : step.id) : undefined
+                  }
+                  className={`w-full flex items-center justify-between gap-3 px-3 py-1.5 text-left ${
+                    step.summary
+                      ? 'hover:bg-slate-50 dark:hover:bg-slate-900/80 cursor-pointer'
+                      : 'cursor-default'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    {step.status === 'running' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-600 dark:text-amber-400 shrink-0" />
+                    ) : step.status === 'done' ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    ) : step.status === 'error' ? (
+                      <AlertCircle className="w-3.5 h-3.5 text-red-600 dark:text-red-400 shrink-0" />
+                    ) : (
+                      <CircleDashed className="w-3.5 h-3.5 text-slate-300 dark:text-slate-600 shrink-0" />
+                    )}
+                    <span className="font-mono text-[11px] tabular-nums text-slate-400 dark:text-slate-500 shrink-0">
+                      {String(step.index).padStart(2, '0')}
+                    </span>
+                    <span
+                      className={`truncate ${
+                        step.status === 'pending'
+                          ? 'text-slate-400 dark:text-slate-500'
+                          : 'text-slate-800 dark:text-slate-200'
+                      }`}
+                    >
+                      {step.title}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-2 font-mono text-[11px] tabular-nums text-slate-400 dark:text-slate-500 shrink-0">
+                    {step.estimatedTokens ? <span>~{step.estimatedTokens} tok</span> : null}
+                    {step.durationMs !== undefined ? (
+                      <span>{(step.durationMs / 1000).toFixed(1)}s</span>
+                    ) : null}
+                  </div>
+                </button>
+                {isExpanded && step.summary && (
+                  <div className="px-3 pb-2 pl-9 text-[11px] text-slate-600 dark:text-slate-400 whitespace-pre-wrap leading-relaxed font-mono">
+                    {step.summary}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function EngineTraceStrip({ trace, model }: { trace: EngineTrace; model?: string }) {
   const [open, setOpen] = useState(false);
 
@@ -137,6 +236,9 @@ function EngineTraceStrip({ trace, model }: { trace: EngineTrace; model?: string
       <div className="text-[11px] text-slate-400 dark:text-slate-500 font-mono tabular-nums pt-0.5 break-all">
         {label}
         {resolved ? ` · ${resolved}` : ''}
+        {trace.subRunsCount && trace.subRunsCount > 1
+          ? ` · 多步拆解 ${trace.subRunsCount} 次`
+          : ''}
       </div>
     );
   }
@@ -157,6 +259,12 @@ function EngineTraceStrip({ trace, model }: { trace: EngineTrace; model?: string
           <span className="text-emerald-700 dark:text-emerald-400 font-medium">
             经由本地 pi CLI
           </span>
+          {trace.subRunsCount && trace.subRunsCount > 1 && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span>拆解 {trace.subRunsCount} 步调用</span>
+            </>
+          )}
           {trace.pid && (
             <>
               <span aria-hidden="true">·</span>
@@ -593,6 +701,9 @@ export default function App() {
           body: JSON.stringify({
             runId,
             engine: effectiveSettings.engine,
+            executionMode:
+              effectiveSettings.executionMode ??
+              (effectiveSettings.engine === 'gemini' ? 'single' : 'decomposed'),
             messages: sessionSnapshot.messages,
             model: effectiveSettings.model,
             thinkingLevel: effectiveSettings.thinkingLevel,
@@ -686,6 +797,9 @@ export default function App() {
               }));
             } else if (eventName === 'workspace_changed') {
               refreshWorkspaceTree();
+            } else if (eventName === 'plan_update') {
+              const planSteps = (payload.steps ?? []) as DecomposedStep[];
+              updateAssistant((m) => ({ ...m, planSteps }));
             } else if (eventName === 'engine_trace') {
               const trace = payload as unknown as EngineTrace;
               updateAssistant((m) => ({ ...m, trace }));
@@ -1035,7 +1149,7 @@ export default function App() {
   const detectedContextLimit = (() => {
     if (!errorBanner) return null;
     if (
-      !/exceed_context_size_error|n_ctx|context_length_exceeded|exceeds the available context size|maximum context length/i.test(
+      !/exceed_context_size_error|n_ctx|context_length_exceeded|exceeds the available context size|context size has been exceeded|maximum context length|context_size/i.test(
         errorBanner
       )
     ) {
@@ -1054,6 +1168,7 @@ export default function App() {
       const nextSettings: ModelSettings = {
         ...modelSettings,
         piSlimMode: true,
+        executionMode: 'decomposed',
         contextBudget: targetBudget,
         thinkingLevel: modelSettings.thinkingLevel === 'HIGH' ? 'LOW' : modelSettings.thinkingLevel,
       };
@@ -1327,6 +1442,10 @@ export default function App() {
                       </div>
                     ) : (
                       <div className="space-y-2.5">
+                        {msg.planSteps && msg.planSteps.length > 0 && (
+                          <DecomposedStepsPanel steps={msg.planSteps} />
+                        )}
+
                         {msg.thinking && (
                           <ThoughtSection
                             thinking={msg.thinking}
@@ -1427,6 +1546,13 @@ export default function App() {
                 thinkingLevel={modelSettings.thinkingLevel}
                 onChangeThinkingLevel={(thinkingLevel) =>
                   handleChangeModelSettings({ thinkingLevel })
+                }
+                executionMode={
+                  (modelSettings.executionMode ??
+                    (modelSettings.engine === 'gemini' ? 'single' : 'decomposed')) as ExecutionMode
+                }
+                onChangeExecutionMode={(executionMode) =>
+                  handleChangeModelSettings({ executionMode })
                 }
                 enabledTools={activeSession.enabledTools}
                 onOpenModelTab={() => {

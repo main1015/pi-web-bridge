@@ -5,12 +5,13 @@ import {
   CornerDownLeft,
   Cpu,
   FileCode2,
+  GitBranch,
   Shield,
   Slash,
   Square,
   X,
 } from 'lucide-react';
-import type { EngineMode, ThinkingOption, ToolName } from '../types/pi';
+import type { EngineMode, ExecutionMode, ThinkingOption, ToolName } from '../types/pi';
 
 interface SlashCommandItem {
   command: string;
@@ -44,6 +45,8 @@ interface PromptComposerProps {
   model: string;
   thinkingLevel: ThinkingOption;
   onChangeThinkingLevel: (level: ThinkingOption) => void;
+  executionMode: ExecutionMode;
+  onChangeExecutionMode: (mode: ExecutionMode) => void;
   enabledTools: ToolName[];
   onOpenModelTab: () => void;
   onOpenToolsTab: () => void;
@@ -65,6 +68,8 @@ export function PromptComposer({
   model,
   thinkingLevel,
   onChangeThinkingLevel,
+  executionMode,
+  onChangeExecutionMode,
   enabledTools,
   onOpenModelTab,
   onOpenToolsTab,
@@ -280,6 +285,22 @@ export function PromptComposer({
                   ? '只读审查 (4)'
                   : `工具 (${enabledTools.length}/7)`}
               </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                onChangeExecutionMode(executionMode === 'decomposed' ? 'single' : 'decomposed')
+              }
+              title="切换多步拆解执行（大文件自动分片并在独立微上下文中完成，适配 8K 小上下文）"
+              className={`inline-flex items-center gap-1.5 text-xs px-2 py-1 rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                executionMode === 'decomposed'
+                  ? 'border-emerald-300 dark:border-emerald-800/80 bg-emerald-50/80 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300'
+                  : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              <GitBranch className="w-3 h-3" />
+              <span>{executionMode === 'decomposed' ? '多步拆解' : '标准单轮'}</span>
             </button>
           </div>
 

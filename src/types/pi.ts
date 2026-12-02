@@ -4,6 +4,8 @@ export type ThinkingOption = 'LOW' | 'MEDIUM' | 'HIGH';
 
 export type EngineMode = 'gemini' | 'openai-compat' | 'pi-rpc';
 
+export type ExecutionMode = 'single' | 'decomposed';
+
 export type ModelOption = string;
 
 export interface ModelSettings {
@@ -16,6 +18,7 @@ export interface ModelSettings {
   piProvider: string;
   piSlimMode?: boolean;
   contextBudget?: number;
+  executionMode?: ExecutionMode;
 }
 
 export interface EngineStatus {
@@ -35,6 +38,7 @@ export interface EngineTrace {
   resolvedModel?: string;
   cwd?: string;
   rpcEvents?: string[];
+  subRunsCount?: number;
 }
 
 export interface EngineTestResult {
@@ -64,12 +68,25 @@ export interface ToolCallEvent {
   durationMs?: number;
 }
 
+export interface DecomposedStep {
+  id: string;
+  index: number;
+  total: number;
+  title: string;
+  kind: 'plan' | 'inspect' | 'execute' | 'synthesize';
+  status: 'pending' | 'running' | 'done' | 'error';
+  summary?: string;
+  durationMs?: number;
+  estimatedTokens?: number;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant' | 'system';
   content: string;
   thinking?: string;
   toolCalls?: ToolCallEvent[];
+  planSteps?: DecomposedStep[];
   attachedFiles?: string[];
   timestamp: number;
   model?: string;

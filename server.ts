@@ -23,6 +23,7 @@ import {
 import type {
   ChatMessage,
   EngineMode,
+  ExecutionMode,
   ModelOption,
   SessionRecord,
   ThinkingOption,
@@ -391,6 +392,7 @@ app.post('/api/agent/stream', async (req, res) => {
   const {
     runId,
     engine = 'gemini',
+    executionMode,
     messages,
     model = 'gemini-4-hydrogen',
     thinkingLevel = 'HIGH',
@@ -405,6 +407,7 @@ app.post('/api/agent/stream', async (req, res) => {
   } = req.body as {
     runId?: string;
     engine?: EngineMode;
+    executionMode?: ExecutionMode;
     messages?: ChatMessage[];
     model?: ModelOption;
     thinkingLevel?: ThinkingOption;
@@ -448,6 +451,7 @@ app.post('/api/agent/stream', async (req, res) => {
   try {
     await runAgentStream({
       engine,
+      executionMode,
       messages,
       model,
       thinkingLevel,
