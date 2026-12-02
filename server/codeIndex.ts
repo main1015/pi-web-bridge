@@ -798,3 +798,81 @@ export async function searchWorkspaceRag(
   }
   return out;
 }
+
+export function extractCompactProjectBrief(maxChars = 720): string {
+  const parts: string[] = [];
+  let remaining = maxChars;
+
+  // 1. Check manifest for tech stack (1-2 lines)
+  try {
+    const pkgPath = resolveSafePath('package.json');
+    if (fs.existsSync(pkgPath) && fs.statSync(pkgPath).isFile()) {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as {
+        name?: string;
+        dependencies?: Record<string, string>;
+        scripts?: Record<string, string>;
+      };
+      const deps = Object.keys(pkg.dependencies ?? {}).slice(0, 8).join(', ');
+      const scripts = Object.keys(pkg.scripts ?? {}).slice(0, 5).join(', ');
+      const line = `Stack(package.json ${pkg.name || ''}): deps=[${deps}] scripts=[${scripts}]`.trim();
+      parts.push(line.slice(0, 180));
+      remaining -= Math.min(remaining, line.length + 2);
+    }
+  } catch {
+    // ignore
+  }
+
+  try {
+    const pyProjPath = resolveSafePath('pyproject.toml');
+    if (remaining > 120 && fs.existsSync(pyProjPath) && fs.statSync(pyProjPath).isFile()) {
+      const raw = fs.readFileSync(pyProjPath, 'utf8').slice(0, 1500);
+      const nameM = /^name\s*=\s*["']([^"']+)["']/m.exec(raw);
+      const pyReq = /^requires-python\s*=\s*["']([^"']+)["']/m.exec(raw);
+      const line = `Python(${nameM?.[1] || 'project'} ${pyReq?.[1] || ''})`.trim();
+      parts.push(line);
+      remaining -= line.length + 2;
+    }
+  } catch {
+    // ignore
+  }
+
+  // 2. Extract headings + key rule bullets from AGENTS.md / CLAUDE.md / README.md
+  const docCandidates = ['AGENTS.md', 'CLAUDE.md', '.cursorrules', 'README.md'];
+  for (const rel of docCandidates) {
+    if (remaining < 140) break;
+    try {
+      const abs = resolveSafePath(rel);
+      if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
+      const raw = fs.readFileSync(abs, 'utf8').slice(0, 16000);
+      const lines = raw.split('\n');
+      const distilled: string[] = [];
+      let inCodeFence = false;
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (trimmed.startsWith('```')) {
+          inCodeFence = !inCodeFence;
+          continue;
+        }
+        if (inCodeFence || !trimmed || trimmed.startsWith('![') || trimmed.startsWith('<')) continue;
+        if (/^#{1,3}\s+/.test(trimmed) || /^[-*]\s+/.test(trimmed)) {
+          distilled.push(trimmed.slice(0, 110));
+        } else if (distilled.length < 4 && trimmed.length > 15 && !trimmed.startsWith('|')) {
+          distilled.push(trimmed.slice(0, 110));
+        }
+        if (distilled.join('\n').length >= remaining - 30) break;
+      }
+      if (distilled.length > 0) {
+        const block = `[${rel} digest]\n${distilled.join('\n')}`.slice(0, remaining);
+        parts.push(block);
+        remaining -= block.length + 2;
+      }
+      // One primary architectural doc is enough
+      if (rel === 'AGENTS.md' || rel === 'CLAUDE.md') break;
+    } catch {
+      // ignore
+    }
+  }
+
+  return parts.join('\n').slice(0, maxChars).trim();
+}
+

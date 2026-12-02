@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import {
@@ -33,6 +34,7 @@ import {
   writeWorkspaceFile,
 } from './workspace.ts';
 import {
+  extractCompactProjectBrief,
   extractFileOutline,
   extractFileOutlineSync,
   isCodeProgramFile,
@@ -684,6 +686,7 @@ function getPiCapabilities(piCommand: string): Promise<Set<string>> {
           '--no-prompt-templates',
           '--no-themes',
           '--no-session',
+          '--no-context-files',
           '--system-prompt',
           '--append-system-prompt',
         ];
@@ -785,6 +788,9 @@ export interface AgentRunParams {
   enabledTools: ToolName[];
   customInstruction?: string;
   systemPromptOverride?: string;
+  cwdOverride?: string;
+  piThinkingOverride?: 'off' | 'minimal' | 'low' | 'medium' | 'high';
+  maxOutputTokens?: number;
   signal: AbortSignal;
   emit: (event: string, data: unknown) => void;
 }
@@ -1100,6 +1106,10 @@ async function runOpenAICompatStream(params: AgentRunParams): Promise<void> {
       compactOpenAIMessages(chatMessages, maxInputTokens);
     }
 
+    const maxOutTokens =
+      params.maxOutputTokens ??
+      (contextBudget > 0 ? Math.min(2400, Math.floor(contextBudget * 0.35)) : undefined);
+
     const res = await fetch(endpoint, {
       method: 'POST',
       headers,
@@ -1108,6 +1118,7 @@ async function runOpenAICompatStream(params: AgentRunParams): Promise<void> {
         model,
         messages: chatMessages,
         stream: true,
+        ...(maxOutTokens ? { max_tokens: maxOutTokens } : {}),
         ...(tools ? { tools } : {}),
       }),
     });
@@ -1409,6 +1420,7 @@ async function buildPiCliArgs(options: {
   model: string;
   piProvider?: string;
   thinkingLevel: ThinkingOption;
+  piThinkingOverride?: 'off' | 'minimal' | 'low' | 'medium' | 'high';
   enabledTools: ToolName[];
   slimMode: boolean;
   customInstruction?: string;
@@ -1419,6 +1431,7 @@ async function buildPiCliArgs(options: {
     model,
     piProvider,
     thinkingLevel,
+    piThinkingOverride,
     enabledTools,
     slimMode,
     customInstruction,
@@ -1433,7 +1446,7 @@ async function buildPiCliArgs(options: {
   } else if (model) {
     cliArgs.push('--model', model);
   }
-  cliArgs.push('--thinking', thinkingLevel.toLowerCase());
+  cliArgs.push('--thinking', piThinkingOverride || thinkingLevel.toLowerCase());
 
   if (enabledTools.length > 0) {
     cliArgs.push('--tools', enabledTools.join(','));
@@ -1450,6 +1463,7 @@ async function buildPiCliArgs(options: {
     if (caps.has('--no-skills')) cliArgs.push('--no-skills');
     if (caps.has('--no-prompt-templates')) cliArgs.push('--no-prompt-templates');
     if (caps.has('--no-themes')) cliArgs.push('--no-themes');
+    if (caps.has('--no-context-files')) cliArgs.push('--no-context-files');
     if (caps.has('--system-prompt')) {
       cliArgs.push(
         '--system-prompt',
@@ -1465,6 +1479,14 @@ async function buildPiCliArgs(options: {
   return cliArgs;
 }
 
+function getIsolatedPiCwd(): string {
+  const dir = path.join(os.tmpdir(), 'pi-web-isolated-cwd');
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  return dir;
+}
+
 async function runPiRpcStream(params: AgentRunParams): Promise<void> {
   const {
     messages,
@@ -1477,10 +1499,13 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
     enabledTools,
     customInstruction,
     systemPromptOverride,
+    cwdOverride,
+    piThinkingOverride,
     signal,
     emit,
   } = params;
 
+  const effectiveCwd = cwdOverride || WORKSPACE_ROOT;
   const promptText = buildPiPromptText(messages, {
     enabledTools,
     contextBudget,
@@ -1496,6 +1521,7 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
     model,
     piProvider,
     thinkingLevel,
+    piThinkingOverride,
     enabledTools,
     slimMode: piSlimMode,
     customInstruction,
@@ -1507,7 +1533,7 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
 
   await new Promise<void>((resolve, reject) => {
     const child = spawn(piCommand, cliArgs, {
-      cwd: WORKSPACE_ROOT,
+      cwd: effectiveCwd,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
@@ -1517,6 +1543,7 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
     let streamedTextForTurn = false;
     let streamedThoughtForTurn = false;
     let hasAssistantText = false;
+    let hasAssistantThought = false;
     let hasToolCalls = false;
     let emittedError = false;
     let lastErrorMessage: string | undefined;
@@ -1656,6 +1683,7 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
             emit('text_delta', { text: ae.delta });
           } else if (aeType === 'thinking_delta' && typeof ae.delta === 'string') {
             streamedThoughtForTurn = true;
+            hasAssistantThought = true;
             emit('thought_delta', { text: ae.delta });
           } else if (aeType === 'error' && maybeError) {
             reportError(maybeError);
@@ -1682,6 +1710,7 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
                   .map((c) => c.thinking)
                   .join('');
                 if (fullThinking) {
+                  hasAssistantThought = true;
                   emit('thought_delta', { text: fullThinking });
                 }
               }
@@ -1751,7 +1780,9 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
               const fallbackErr =
                 lastErrorMessage ||
                 stderrBuf.trim() ||
-                (enabledTools.length > 0
+                (hasAssistantThought
+                  ? 'Pi CLI 仅返回了推理思考过程（未输出正文，可能被上下文长度或推理预算截断）。'
+                  : enabledTools.length > 0
                   ? 'Pi CLI 已结束但模型未返回任何内容（也未产生流式 token）。很可能是当前本地模型或 Provider 网关不支持 Function Calling（--tools）参数导致请求被直接拒绝。请尝试在右侧「工具权限」切换为「纯对话」再试，或检查服务端与模型网关日志。'
                   : 'Pi CLI 已结束但未返回任何文本输出，请检查服务端终端或本地模型日志。');
               reportError(fallbackErr);
@@ -1830,6 +1861,8 @@ async function runIsolatedSubTurn(
     systemPrompt: string;
     tools: ToolName[];
     thinkingLevel: ThinkingOption;
+    piThinkingOverride?: 'off' | 'minimal' | 'low' | 'medium' | 'high';
+    maxOutputTokens?: number;
     streamTextToClient?: boolean;
     streamThinkingToClient?: boolean;
     forwardToolsToClient?: boolean;
@@ -1890,9 +1923,12 @@ async function runIsolatedSubTurn(
       executionMode: 'single',
       messages: [subMessage],
       thinkingLevel: opts.thinkingLevel,
+      piThinkingOverride: opts.piThinkingOverride,
+      maxOutputTokens: opts.maxOutputTokens,
       piSlimMode: true,
       enabledTools: opts.tools,
       systemPromptOverride: opts.systemPrompt,
+      cwdOverride: opts.tools.length === 0 ? getIsolatedPiCwd() : undefined,
       emit: subEmit,
     });
   } catch (err) {
@@ -2204,6 +2240,13 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
     topDirEntries = [];
   }
 
+  let projectBrief = '';
+  try {
+    projectBrief = truncateTextToTokens(extractCompactProjectBrief(680), 220, '...');
+  } catch {
+    projectBrief = '';
+  }
+
   const allOutlines = new Map<string, FileOutline>();
   for (const o of primaryOutlines) allOutlines.set(o.path, o);
   for (const m of ragMatches) {
@@ -2217,7 +2260,7 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
   steps[0].status = 'done';
   steps[0].durationMs = Date.now() - indexStart;
   steps[0].estimatedTokens = 0;
-  steps[0].summary = `已提取 ${allOutlines.size} 个文件 AST 大纲（${totalSymbols} 个符号）及 ${ragMatches.length} 份 RAG 关联命中（0 LLM Token）`;
+  steps[0].summary = `已提取 ${allOutlines.size} 个文件 AST 大纲（${totalSymbols} 个符号）、${ragMatches.length} 份 RAG 命中${projectBrief ? '及项目规范摘要' : ''}（0 LLM Token）`;
 
   const planStep: DecomposedStep = {
     id: 'step_plan',
@@ -2231,9 +2274,9 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
   emitPlan();
 
   // Build bounded AST + RAG context for the model to choose line slices itself
-  const outlineBudget = Math.max(700, Math.floor(effectiveBudget * 0.14));
+  const outlineBudget = Math.max(580, Math.floor(effectiveBudget * 0.11));
   const outlineBlocks: string[] = [];
-  const perOutlineCap = Math.max(220, Math.floor(outlineBudget / Math.max(1, allOutlines.size)));
+  const perOutlineCap = Math.max(200, Math.floor(outlineBudget / Math.max(1, allOutlines.size)));
   for (const outline of allOutlines.values()) {
     outlineBlocks.push(
       truncateTextToTokens(outline.rendered, perOutlineCap, '  ... [remaining outline symbols capped]')
@@ -2251,7 +2294,8 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
 
   const canModifyOrRun = enabledTools.some((t) => t === 'write' || t === 'edit' || t === 'bash');
   const plannerPrompt = [
-    `User Goal: ${truncateTextToTokens(userGoal, 280, '...')}`,
+    `User Goal: ${truncateTextToTokens(userGoal, 220, '...')}`,
+    projectBrief ? `<project_rules>\n${projectBrief}\n</project_rules>` : '',
     outlineBlocks.length > 0
       ? `<ast_outlines>\n${truncateTextToTokens(
           outlineBlocks.join('\n\n'),
@@ -2260,12 +2304,11 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
         )}\n</ast_outlines>`
       : `Workspace top-level entries: ${topDirEntries.join(', ') || '(empty)'}`,
     ragHitsText
-      ? `<rag_hits>\n${truncateTextToTokens(ragHitsText, 260, '...')}\n</rag_hits>`
+      ? `<rag_hits>\n${truncateTextToTokens(ragHitsText, 220, '...')}\n</rag_hits>`
       : '',
     `Enabled execution tools: ${enabledTools.join(', ') || 'none'}`,
     '',
-    `Select ONLY the specific [startLine..endLine] code slices from <ast_outlines> or <rag_hits> you need to read to answer the goal (up to 5 slices; each slice ideally <= ${maxChunkLines} lines).`,
-    'Output ONLY strict compact JSON:',
+    `Select ONLY the specific [startLine..endLine] code slices from <ast_outlines> or <rag_hits> you need to read (up to 4 slices; each <= ${maxChunkLines} lines). Keep internal thinking ultra-brief (<=120 words) and output compact JSON immediately:`,
     '{"slices":[{"path":"relative/path.py","startLine":120,"endLine":180,"reason":"why this range"}],"grepQueries":[{"pattern":"keyword","path":"."}],"executeTasks":[{"title":"...","instruction":"...","tools":["read","edit"]}]}',
     'Include "executeTasks" ONLY if the user explicitly requested editing files or running commands (not just asking for a plan/review).',
   ]
@@ -2273,15 +2316,17 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
     .join('\n');
 
   const planStart = Date.now();
-  planStep.estimatedTokens = estimateTokens(plannerPrompt) + 120;
+  planStep.estimatedTokens = estimateTokens(plannerPrompt) + 100;
   emitPlan();
 
   const planRes = await runIsolatedSubTurn(params, {
     prompt: plannerPrompt,
     systemPrompt:
-      'You are a modern IDE code-navigation planner. Use the AST symbol line spans [Lstart-Lend] and RAG hits to choose ONLY the exact line ranges needed. Return compact valid JSON only.',
+      'You are a modern IDE code-navigation planner. Use the AST symbol spans [Lstart-Lend], project rules, and RAG hits to pick ONLY exact line ranges. Think for <=120 words and output compact JSON immediately.',
     tools: [],
     thinkingLevel: 'LOW',
+    piThinkingOverride: effectiveBudget <= 16384 ? 'off' : 'low',
+    maxOutputTokens: 700,
   });
   trackSubResult(planRes);
 
@@ -2290,7 +2335,11 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
     return;
   }
 
-  if (planRes.error && !planRes.text) {
+  const isFatalTransportErr =
+    Boolean(planRes.error) &&
+    /(?:无法启动|ENOENT|ECONNREFUSED|HTTP 401|HTTP 403|HTTP 404|API_KEY)/i.test(planRes.error || '');
+
+  if (isFatalTransportErr || (planRes.error && !planRes.text && !planRes.thinking && allOutlines.size === 0)) {
     planStep.status = 'error';
     planStep.summary = planRes.error;
     planStep.durationMs = Date.now() - planStart;
@@ -2300,7 +2349,8 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
     return;
   }
 
-  const parsedPlan = parseJsonObjectFromText(planRes.text) ?? {};
+  const parsedPlan = parseJsonObjectFromText(planRes.text || planRes.thinking) ?? {};
+  const plannerUsedFallback = !planRes.text && (!Array.isArray(parsedPlan.slices) || parsedPlan.slices.length === 0);
 
   // Phase 2: Build validated slice sub-tasks from the model's autonomous AST decisions
   const subTasks: PlannedSubTask[] = [];
@@ -2364,12 +2414,22 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
     pushValidatedSlice(rel, startLine, endLine, reason, 5);
   }
 
-  // Ensure every primary attached file gets at least its top-ranked AST symbol slices if model omitted it or returned invalid JSON
+  // Ensure every primary attached file & top RAG match gets key AST slices if planner omitted them or only emitted thinking
   for (const primary of primaryOutlines) {
     const hasPrimarySlice = seenSlices.some((s) => s.path === primary.path);
     if (!hasPrimarySlice) {
       for (const fb of buildFallbackSlicesFromOutline(primary, maxChunkLines)) {
         pushValidatedSlice(primary.path, fb.startLine, fb.endLine, fb.reason, 6);
+      }
+    }
+  }
+  if (plannerUsedFallback) {
+    for (const ragMatch of ragMatches.slice(0, 1)) {
+      const hasRagSlice = seenSlices.some((s) => s.path === ragMatch.path);
+      if (!hasRagSlice) {
+        for (const fb of buildFallbackSlicesFromOutline(ragMatch.outline, maxChunkLines).slice(0, 1)) {
+          pushValidatedSlice(ragMatch.path, fb.startLine, fb.endLine, `RAG 关联命中 (${fb.reason})`, 6);
+        }
       }
     }
   }
@@ -2452,7 +2512,9 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
   planStep.durationMs = Date.now() - planStart;
   planStep.summary =
     sliceSummaryList.length > 0
-      ? `模型选定 ${sliceSummaryList.length} 段按需精读切片（${sliceSummaryList.join('、')}）`
+      ? plannerUsedFallback
+        ? `模型规划正文为空，已自动按 AST 大纲与 RAG 命中选定 ${sliceSummaryList.length} 段切片（${sliceSummaryList.join('、')}）`
+        : `模型选定 ${sliceSummaryList.length} 段按需精读切片（${sliceSummaryList.join('、')}）`
       : `已规划 ${subTasks.length} 个独立微上下文子步骤`;
 
   for (const task of subTasks) {
@@ -2526,7 +2588,7 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
           `<code_slice path="${task.path}" lines="${task.startLine}-${task.endLine}" total_lines="${res.totalLines}">`,
           boundedSlice,
           '</code_slice>',
-          'Summarize concrete behavior, symbols, parameters, and exact changes needed in concise bullets (<= 170 words).',
+          'Think briefly (<=120 words) and summarize concrete behavior, symbols, parameters, and exact changes needed in concise bullets (<=150 words).',
           followUpsUsed < 2
             ? 'If this slice calls an uninspected symbol from Available AST Symbols that is critical, optionally end with a single line: FOLLOW_UP: {"path":"...","startLine":1,"endLine":60,"reason":"..."}'
             : '',
@@ -2572,7 +2634,7 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
       subTools = task.tools && task.tools.length > 0 ? task.tools : [];
       const compactFindings = truncateTextToTokens(
         findings.map((f, idx) => `${idx + 1}. [${f.title}]\n${f.summary}`).join('\n\n'),
-        Math.max(400, Math.floor(effectiveBudget * 0.25)),
+        Math.max(400, Math.floor(effectiveBudget * 0.22)),
         '... [earlier findings trimmed]'
       );
       subPrompt = [
@@ -2594,9 +2656,12 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
       systemPrompt:
         subTools.length > 0
           ? buildCompactPiSystemPrompt(subTools, customInstruction)
-          : 'You are a focused code-slice analyzer. Analyze ONLY the provided lines accurately; never invent unseen code.',
+          : 'You are a focused code-slice analyzer. Keep internal thinking brief (<=120 words) and analyze ONLY the provided lines accurately; never invent unseen code.',
       tools: subTools,
       thinkingLevel: intermediateThinking,
+      piThinkingOverride:
+        subTools.length === 0 && effectiveBudget <= 16384 ? 'minimal' : undefined,
+      maxOutputTokens: 1100,
       forwardToolsToClient: task.kind === 'execute',
     });
     trackSubResult(subRes);
@@ -2607,12 +2672,24 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
     }
 
     uiStep.durationMs = Date.now() - stepStart;
-    if (subRes.error && !subRes.text) {
+    if (subRes.error && !subRes.text && !subRes.thinking) {
       uiStep.status = 'error';
       uiStep.summary = subRes.error;
       findings.push({ title: task.title, summary: `[Step failed: ${subRes.error}]` });
     } else {
-      let summaryText = subRes.text || '(无输出)';
+      const distilledThinking = subRes.thinking
+        ? subRes.thinking
+            .split('\n')
+            .map((l) => l.trim())
+            .filter(Boolean)
+            .slice(-6)
+            .join('\n')
+        : '';
+      let summaryText =
+        subRes.text ||
+        (distilledThinking
+          ? `[由推理末尾提炼]\n${truncateTextToTokens(distilledThinking, 160, '...')}`
+          : '(无输出)');
       if (task.action === 'slice' && followUpsUsed < 2) {
         const extracted = extractFollowUpSlice(summaryText, maxChunkLines);
         summaryText = extracted.cleanedText || summaryText;
@@ -2678,8 +2755,14 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
   emitPlan();
   const synthStart = Date.now();
 
-  const synthFindingBudget = Math.max(900, Math.floor(effectiveBudget * 0.45));
-  const perFindingCap = Math.max(150, Math.floor(synthFindingBudget / Math.max(1, findings.length)));
+  const synthFindingBudget =
+    effectiveBudget <= 8192
+      ? Math.min(1850, Math.floor(effectiveBudget * 0.23))
+      : Math.min(3600, Math.floor(effectiveBudget * 0.28));
+  const perFindingCap = Math.min(
+    340,
+    Math.max(150, Math.floor(synthFindingBudget / Math.max(1, findings.length)))
+  );
   const findingsText = findings
     .map(
       (f, idx) =>
@@ -2688,13 +2771,16 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
     .join('\n\n');
 
   const synthPrompt = [
-    `User Request:\n${truncateTextToTokens(userGoal, 320, '...')}`,
+    `User Request:\n${truncateTextToTokens(userGoal, 280, '...')}`,
+    projectBrief
+      ? `<project_rules>\n${truncateTextToTokens(projectBrief, 180, '...')}\n</project_rules>`
+      : '',
     outlineBlocks.length > 0
       ? `AST File Map:\n${truncateTextToTokens(
           Array.from(allOutlines.values())
             .map((o) => `${o.path} (${o.totalLines} lines, ${o.symbols.length} symbols)`)
             .join(', '),
-          160,
+          140,
           '...'
         )}`
       : '',
@@ -2706,7 +2792,7 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
         )}`
       : '',
     customInstruction?.trim() ? `Additional Workspace Rules:\n${customInstruction.trim()}` : '',
-    'Now synthesize all verified findings into a clear, actionable, well-structured final response in the same language as the user. Cite exact file paths and line ranges from the inspected slices.',
+    'Keep internal reasoning concise (<=200 words) so plenty of budget remains for the final answer. Synthesize all verified findings into a clear, actionable, well-structured final response in the same language as the user, citing exact file paths and line ranges.',
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -2717,9 +2803,11 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
   const synthRes = await runIsolatedSubTurn(params, {
     prompt: synthPrompt,
     systemPrompt:
-      'You are Pi. Synthesize the AST-guided line-slice analysis findings into a clear, accurate, actionable final response for the user.',
+      'You are Pi. Keep internal thinking concise (<=200 words) and synthesize the AST-guided line-slice findings into a clear, accurate, actionable final response for the user.',
     tools: [],
     thinkingLevel: synthThinking,
+    piThinkingOverride: effectiveBudget <= 8192 ? 'low' : undefined,
+    maxOutputTokens: effectiveBudget <= 8192 ? 2600 : 4000,
     streamTextToClient: true,
     streamThinkingToClient: true,
   });
@@ -2727,10 +2815,27 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
 
   synthStep.durationMs = Date.now() - synthStart;
   if (synthRes.error && !synthRes.text) {
-    synthStep.status = 'error';
-    synthStep.summary = synthRes.error;
-    emitPlan();
-    emit('error', { message: synthRes.error });
+    if (findings.length > 0) {
+      const fallbackReply = [
+        '已完成 AST 分步代码片段精读（汇总阶段模型未输出完整正文，以下为各关键代码段的已验证结论）：',
+        '',
+        ...findings.map((f, idx) => `### ${idx + 1}. ${f.title}\n${f.summary}`),
+      ].join('\n');
+      emit('text_delta', { text: fallbackReply });
+      synthStep.status = 'done';
+      synthStep.summary = `汇总生成受限，已直接输出 ${findings.length} 项分段精读验证结果`;
+      emitPlan();
+    } else if (synthRes.thinking) {
+      emit('text_delta', { text: truncateTextToTokens(synthRes.thinking, 600, '...') });
+      synthStep.status = 'done';
+      synthStep.summary = `已提取推理结论作为最终回复（共 ${subRunsCount} 次微上下文调用）`;
+      emitPlan();
+    } else {
+      synthStep.status = 'error';
+      synthStep.summary = synthRes.error;
+      emitPlan();
+      emit('error', { message: synthRes.error });
+    }
   } else {
     synthStep.status = 'done';
     synthStep.summary = `已输出最终回答（共 ${subRunsCount} 次独立微上下文调用）`;
