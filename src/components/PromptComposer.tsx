@@ -277,9 +277,9 @@ export function PromptComposer({
               <span className="tabular-nums">
                 {enabledTools.length === 7
                   ? '全部工具 (7/7)'
-                  : enabledTools.length === 3 &&
-                    ['read', 'edit', 'bash'].every((t) => enabledTools.includes(t as ToolName))
-                  ? '精简代理 (3)'
+                  : enabledTools.length === 4 &&
+                    ['read', 'write', 'edit', 'bash'].every((t) => enabledTools.includes(t as ToolName))
+                  ? '精简代理 (4)'
                   : enabledTools.length === 4 &&
                     ['read', 'grep', 'find', 'ls'].every((t) => enabledTools.includes(t as ToolName))
                   ? '只读审查 (4)'

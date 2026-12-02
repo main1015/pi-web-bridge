@@ -996,7 +996,7 @@ export function InspectorPanel({
               </span>
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed mb-3">
-              遵循 Pi 的最小内核设计：小上下文模型（如 8K）推荐「精简代理」仅保留核心 3 工具以降低 Schema 占用。
+              遵循 Pi 的最小内核设计：小上下文模型（如 8K）推荐「精简代理」保留核心 4 工具（读/写/改/执行），兼顾代码落盘与低 Schema 占用。
             </p>
 
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 mb-4">
@@ -1012,7 +1012,7 @@ export function InspectorPanel({
                 onClick={() => onApplyToolPreset('compact')}
                 className="px-2 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200 transition-colors whitespace-nowrap"
               >
-                精简代理 (3)
+                精简代理 (4)
               </button>
               <button
                 type="button"

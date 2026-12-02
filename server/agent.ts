@@ -1852,6 +1852,7 @@ interface SubTurnResult {
   inputTokens: number;
   outputTokens: number;
   aborted: boolean;
+  mutatedTools: Array<{ name: ToolName; summary: string }>;
 }
 
 async function runIsolatedSubTurn(
@@ -1875,6 +1876,7 @@ async function runIsolatedSubTurn(
   let inputTokens = 0;
   let outputTokens = 0;
   let aborted = false;
+  const mutatedTools: Array<{ name: ToolName; summary: string }> = [];
 
   const subEmit = (event: string, data: unknown) => {
     const payload = (data ?? {}) as Record<string, unknown>;
@@ -1902,11 +1904,21 @@ async function runIsolatedSubTurn(
       }
     } else if (event === 'done') {
       if (payload.aborted) aborted = true;
-    } else if (
-      opts.forwardToolsToClient &&
-      (event === 'tool_start' || event === 'tool_end' || event === 'workspace_changed')
-    ) {
-      baseParams.emit(event, data);
+    } else {
+      if (event === 'tool_end') {
+        const toolName = String(payload.name ?? '') as ToolName;
+        const status = String(payload.status ?? '');
+        if (status === 'done' && (toolName === 'write' || toolName === 'edit' || toolName === 'bash')) {
+          const resultText = String(payload.result ?? '').split('\n')[0]?.trim() || `${toolName} done`;
+          mutatedTools.push({ name: toolName, summary: resultText });
+        }
+      }
+      if (
+        opts.forwardToolsToClient &&
+        (event === 'tool_start' || event === 'tool_end' || event === 'workspace_changed')
+      ) {
+        baseParams.emit(event, data);
+      }
     }
   };
 
@@ -1943,6 +1955,7 @@ async function runIsolatedSubTurn(
     inputTokens,
     outputTokens,
     aborted,
+    mutatedTools,
   };
 }
 
@@ -2096,6 +2109,214 @@ function extractFollowUpSlice(
   }
 }
 
+interface ExtractedFileOp {
+  action: 'write' | 'edit' | 'bash';
+  path?: string;
+  content?: string;
+  oldText?: string;
+  newText?: string;
+  command?: string;
+}
+
+function extractPlannedFileTarget(text: string): string | undefined {
+  const matches = text.match(
+    /[\w./-]+\.(?:py|ts|tsx|js|jsx|mjs|cjs|json|md|yml|yaml|sh|go|rs|java|cpp|c|h|css|html|sql)\b/g
+  );
+  if (!matches || matches.length === 0) return undefined;
+  for (const m of matches) {
+    try {
+      const abs = resolveSafePath(m);
+      if (!fs.existsSync(abs)) return m;
+    } catch {
+      // ignore invalid path
+    }
+  }
+  return matches[matches.length - 1];
+}
+
+function detectExecutionIntent(latestUserText: string): {
+  wantsExecution: boolean;
+  wantsFileCreation: boolean;
+} {
+  const trimmed = latestUserText.trim();
+  const wantsFileCreation =
+    /(?:生成(?:代码|文件|脚本|服务|项目|新文件)?|新建|创建|写入|写一个|写个|保存|落地|输出文件|generate|create\s+file|write\s+file|new\s+file)/i.test(
+      trimmed
+    );
+  const asksForAction =
+    wantsFileCreation ||
+    /(?:修改(?:一下|代码|文件)?|改写|重构代码|改造为|修复|实现|运行|执行|测试|edit|write|create|implement|fix|run|test)/i.test(
+      trimmed
+    );
+  const asksForPlanOnly =
+    /(?:出个?方案|给个?方案|设计方案|怎么改|怎么修改|如何改|如何修改|什么方案|建议|思路|分析一下|看看.*怎么|how\s+to|what\s+plan|propose)/i.test(
+      trimmed
+    ) && !wantsFileCreation && !/(?:直接改|动手改|帮我改|立刻改|apply|implement\s+now)/i.test(trimmed);
+
+  return {
+    wantsExecution: asksForAction && !asksForPlanOnly,
+    wantsFileCreation,
+  };
+}
+
+function extractFallbackFileOperations(
+  rawText: string,
+  fallbackTargetPath?: string
+): ExtractedFileOp[] {
+  const ops: ExtractedFileOp[] = [];
+  const parsedJson = parseJsonObjectFromText(rawText);
+  if (parsedJson && Array.isArray(parsedJson.operations)) {
+    for (const item of parsedJson.operations) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const action = String(rec.action ?? '').toLowerCase();
+      if (
+        action === 'write' &&
+        typeof rec.path === 'string' &&
+        rec.path.trim() &&
+        typeof rec.content === 'string'
+      ) {
+        ops.push({ action: 'write', path: rec.path.trim(), content: rec.content });
+      } else if (
+        action === 'edit' &&
+        typeof rec.path === 'string' &&
+        rec.path.trim() &&
+        typeof rec.oldText === 'string' &&
+        typeof rec.newText === 'string'
+      ) {
+        ops.push({
+          action: 'edit',
+          path: rec.path.trim(),
+          oldText: rec.oldText,
+          newText: rec.newText,
+        });
+      } else if (action === 'bash' && typeof rec.command === 'string' && rec.command.trim()) {
+        ops.push({ action: 'bash', command: rec.command.trim() });
+      }
+    }
+    if (ops.length > 0) return ops;
+  }
+
+  // Fallback: extract complete fenced code block(s) with an unambiguous file path comment or heading
+  const fenceRe = /```[a-zA-Z0-9_+-]*\n([\s\S]*?)```/g;
+  let match: RegExpExecArray | null;
+  while ((match = fenceRe.exec(rawText)) !== null) {
+    const code = match[1];
+    const lines = code.split('\n');
+    if (lines.length < 5) continue;
+    if (/(?:\.\.\.\s*existing\s+code\s*\.\.\.|#\s*\.\.\.\s*rest\s+of)/i.test(code)) continue;
+
+    let detectedPath: string | undefined;
+    const firstLine = lines[0].trim();
+    const headerPathMatch =
+      /^(?:#|\/\/|\/\*|--)\s*(?:file:\s*)?([\w./-]+\.(?:py|ts|tsx|js|jsx|mjs|cjs|json|md|yml|yaml|sh|go|rs|java|cpp|c|h|css|html|sql))\b/i.exec(
+        firstLine
+      );
+    if (headerPathMatch) {
+      detectedPath = headerPathMatch[1].trim();
+    } else {
+      const beforeBlock = rawText.slice(Math.max(0, match.index - 180), match.index);
+      const headingMatch =
+        /([\w./-]+\.(?:py|ts|tsx|js|jsx|mjs|cjs|json|md|yml|yaml|sh|go|rs|java|cpp|c|h|css|html|sql))/gi;
+      let lastPath: string | undefined;
+      let hm: RegExpExecArray | null;
+      while ((hm = headingMatch.exec(beforeBlock)) !== null) {
+        lastPath = hm[1].trim();
+      }
+      if (lastPath) {
+        detectedPath = lastPath;
+      } else if (fallbackTargetPath) {
+        try {
+          if (!fs.existsSync(resolveSafePath(fallbackTargetPath))) {
+            detectedPath = fallbackTargetPath;
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    if (detectedPath) {
+      ops.push({ action: 'write', path: detectedPath, content: code });
+    }
+    if (ops.length >= 3) break;
+  }
+
+  return ops;
+}
+
+async function runServerExecutedOperations(
+  ops: ExtractedFileOp[],
+  enabledTools: ToolName[],
+  signal: AbortSignal,
+  emit: (event: string, data: unknown) => void
+): Promise<Array<{ name: ToolName; summary: string }>> {
+  const executed: Array<{ name: ToolName; summary: string }> = [];
+  let anyMutated = false;
+
+  for (const op of ops) {
+    if (signal.aborted) break;
+
+    let toolName: ToolName = op.action;
+    let args: Record<string, unknown> = {};
+
+    if (op.action === 'write' && op.path && typeof op.content === 'string') {
+      if (enabledTools.includes('write')) {
+        toolName = 'write';
+        args = { path: op.path, content: op.content };
+      } else if (enabledTools.includes('bash')) {
+        // Respect tool allowlist: create/write file via bash python script if write tool is unchecked
+        toolName = 'bash';
+        const b64 = Buffer.from(op.content, 'utf8').toString('base64');
+        const safePathJson = JSON.stringify(op.path);
+        args = {
+          command: `python3 -c "import os,base64; p=${safePathJson}; os.makedirs(os.path.dirname(p) or '.', exist_ok=True); open(p,'wb').write(base64.b64decode('${b64}')); print('Wrote', p)"`,
+        };
+      } else {
+        continue;
+      }
+    } else if (op.action === 'edit' && op.path && typeof op.oldText === 'string' && typeof op.newText === 'string') {
+      if (!enabledTools.includes('edit')) continue;
+      toolName = 'edit';
+      args = { path: op.path, oldText: op.oldText, newText: op.newText };
+    } else if (op.action === 'bash' && op.command) {
+      if (!enabledTools.includes('bash')) continue;
+      toolName = 'bash';
+      args = { command: op.command };
+    } else {
+      continue;
+    }
+
+    const callId = `exec_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const startTime = Date.now();
+    emit('tool_start', { id: callId, name: toolName, args });
+
+    const res = await executeTool(toolName, args, signal, 120);
+    if (res.mutated && res.status === 'done') {
+      anyMutated = true;
+      executed.push({
+        name: toolName,
+        summary: op.path ? `${toolName} ${op.path}` : res.output.split('\n')[0] || `${toolName} done`,
+      });
+    }
+
+    emit('tool_end', {
+      id: callId,
+      name: toolName,
+      status: res.status,
+      result: res.output,
+      diff: res.diff,
+      durationMs: Date.now() - startTime,
+    });
+  }
+
+  if (anyMutated) {
+    emit('workspace_changed', {});
+  }
+
+  return executed;
+}
+
 async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
   const { messages, enabledTools, contextBudget = 0, customInstruction, signal, emit } = params;
 
@@ -2112,28 +2333,49 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
   }
 
   const latestUserMsg = messages[latestUserIdx];
-  let userGoal = latestUserMsg.content.trim();
+  const rawLatestText = latestUserMsg.content.trim();
+  let userGoal = rawLatestText;
   const targetFiles = [...(latestUserMsg.attachedFiles ?? [])];
 
-  // If user sends a short follow-up (e.g. "在看看" / "那怎么改"), walk back to gather attached files & main goal
-  if (userGoal.length <= 36) {
-    let substantiveGoal = '';
+  // Gather recently attached files even if the follow-up message is > 36 chars
+  if (targetFiles.length === 0) {
     for (let i = latestUserIdx - 1; i >= 0; i--) {
       if (messages[i].role !== 'user') continue;
-      const prevUser = messages[i];
-      if (targetFiles.length === 0 && prevUser.attachedFiles?.length) {
-        for (const f of prevUser.attachedFiles) {
+      const prevAttached = messages[i].attachedFiles;
+      if (prevAttached && prevAttached.length > 0) {
+        for (const f of prevAttached) {
           if (!targetFiles.includes(f)) targetFiles.push(f);
         }
+        break;
       }
-      const prevContent = prevUser.content.trim();
-      if (!substantiveGoal && prevContent.length > 20) {
+    }
+  }
+
+  const isFollowUpTurn =
+    rawLatestText.length <= 60 ||
+    /(?:上面|刚才|按方案|按此|照此|根据方案|这个文件|它|继续|下一步|落实|落地|生成代码)/i.test(
+      rawLatestText
+    );
+
+  let priorPlanDigest = '';
+  if (isFollowUpTurn) {
+    let substantiveGoal = '';
+    for (let i = latestUserIdx - 1; i >= 0; i--) {
+      if (messages[i].role === 'assistant' && !priorPlanDigest && messages[i].content.trim()) {
+        const cleanedAssistant = messages[i].content
+          .replace(/```[\s\S]*?```/g, '[code block omitted]')
+          .trim();
+        priorPlanDigest = truncateTextToTokens(cleanedAssistant, 190, '...');
+      }
+      if (messages[i].role !== 'user') continue;
+      const prevContent = messages[i].content.trim();
+      if (!substantiveGoal && prevContent.length > 18) {
         substantiveGoal = prevContent;
       }
-      if (targetFiles.length > 0 && substantiveGoal) break;
+      if (substantiveGoal && priorPlanDigest) break;
     }
     if (substantiveGoal) {
-      userGoal = `${substantiveGoal}\n（用户追问：${userGoal}）`;
+      userGoal = `${substantiveGoal}\n（当前最新指令：${rawLatestText}）`;
     }
   }
 
@@ -2147,7 +2389,7 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
   const isWorkspaceTask =
     targetFiles.length > 0 ||
     userGoal.length > 48 ||
-    /(?:代码|文件|目录|项目|仓库|修改|重构|分析|审查|测试|报错|接口|服务|脚本|怎么改|方案|bug|fix|test|web|api|refactor|review)/i.test(
+    /(?:代码|文件|目录|项目|仓库|修改|重构|分析|审查|测试|报错|接口|服务|脚本|生成|创建|写入|怎么改|方案|bug|fix|test|web|api|refactor|review|generate|create|write)/i.test(
       userGoal
     );
 
@@ -2292,9 +2534,14 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
     })
     .join('\n');
 
+  const { wantsExecution, wantsFileCreation } = detectExecutionIntent(rawLatestText);
   const canModifyOrRun = enabledTools.some((t) => t === 'write' || t === 'edit' || t === 'bash');
   const plannerPrompt = [
-    `User Goal: ${truncateTextToTokens(userGoal, 220, '...')}`,
+    `Latest User Request: ${truncateTextToTokens(rawLatestText, 160, '...')}`,
+    userGoal !== rawLatestText
+      ? `Background Context: ${truncateTextToTokens(userGoal, 160, '...')}`
+      : '',
+    priorPlanDigest ? `<prior_plan>\n${priorPlanDigest}\n</prior_plan>` : '',
     projectBrief ? `<project_rules>\n${projectBrief}\n</project_rules>` : '',
     outlineBlocks.length > 0
       ? `<ast_outlines>\n${truncateTextToTokens(
@@ -2309,8 +2556,10 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
     `Enabled execution tools: ${enabledTools.join(', ') || 'none'}`,
     '',
     `Select ONLY the specific [startLine..endLine] code slices from <ast_outlines> or <rag_hits> you need to read (up to 4 slices; each <= ${maxChunkLines} lines). Keep internal thinking ultra-brief (<=120 words) and output compact JSON immediately:`,
-    '{"slices":[{"path":"relative/path.py","startLine":120,"endLine":180,"reason":"why this range"}],"grepQueries":[{"pattern":"keyword","path":"."}],"executeTasks":[{"title":"...","instruction":"...","tools":["read","edit"]}]}',
-    'Include "executeTasks" ONLY if the user explicitly requested editing files or running commands (not just asking for a plan/review).',
+    '{"slices":[{"path":"relative/path.py","startLine":120,"endLine":180,"reason":"why this range"}],"grepQueries":[{"pattern":"keyword","path":"."}],"executeTasks":[{"title":"...","instruction":"...","tools":["read","write","edit"]}]}',
+    wantsExecution
+      ? 'The user explicitly requested generating/creating/modifying files or running commands. Include concrete "executeTasks" to apply the changes to disk.'
+      : 'Include "executeTasks" ONLY if the user explicitly requested creating, generating, modifying files, or running commands (not just asking for a plan/review).',
   ]
     .filter(Boolean)
     .join('\n');
@@ -2467,31 +2716,35 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
     });
   }
 
-  // Optional execute tasks ONLY if user requested changes/run and write/edit/bash enabled
+  // Optional execute tasks when latest user message asks to generate/create/edit files or run commands
   const rawExecTasks =
     canModifyOrRun && Array.isArray(parsedPlan.executeTasks) ? parsedPlan.executeTasks : [];
-  const wantsExecution =
-    /(?:修改|改写|重构代码|新增|创建|写入|修复|运行|执行|测试|edit|write|create|fix|run|test)/i.test(
-      userGoal
-    ) && !/(?:方案|怎么修改|如何修改|建议|思路|plan|how to)/i.test(userGoal);
+  const requestedTargetPath = extractPlannedFileTarget(rawLatestText);
 
-  if (wantsExecution) {
+  let executionPermissionWarning = '';
+  if (wantsExecution && !canModifyOrRun) {
+    executionPermissionWarning =
+      '当前会话仅开启了只读/对话权限（未启用 `write`、`edit` 或 `bash` 工具），因此无法直接向工作区磁盘生成或修改代码文件。请在右侧栏「工具权限控制」中启用 `write`/`edit` 或切换至「精简代理」后重试。';
+  } else if (wantsExecution && canModifyOrRun) {
     let addedExec = 0;
     for (const et of rawExecTasks) {
       if (addedExec >= 2) break;
       if (!et || typeof et !== 'object') continue;
       const rec = et as { title?: unknown; instruction?: unknown; tools?: unknown };
       const title =
-        typeof rec.title === 'string' && rec.title.trim() ? rec.title.trim() : '执行代码修改或验证';
+        typeof rec.title === 'string' && rec.title.trim() ? rec.title.trim() : '生成或修改工作区代码文件';
       const instr =
         typeof rec.instruction === 'string' && rec.instruction.trim() ? rec.instruction.trim() : title;
       const reqTools = Array.isArray(rec.tools)
         ? (rec.tools.filter((t) => typeof t === 'string' && enabledTools.includes(t as ToolName)) as ToolName[])
         : [];
-      const stepTools =
-        reqTools.length > 0
-          ? reqTools
-          : (['read', 'edit', 'write', 'bash'].filter((t) => enabledTools.includes(t as ToolName)) as ToolName[]);
+      const fallbackExecTools = ['read', 'write', 'edit', 'bash'].filter((t) =>
+        enabledTools.includes(t as ToolName)
+      ) as ToolName[];
+      const stepTools = reqTools.length > 0 ? reqTools : fallbackExecTools;
+      if (wantsFileCreation && enabledTools.includes('write') && !stepTools.includes('write')) {
+        stepTools.push('write');
+      }
       subTasks.push({
         id: `exec_${addedExec}`,
         title,
@@ -2499,6 +2752,28 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
         action: 'execute',
         instruction: instr,
         tools: stepTools,
+      });
+      addedExec++;
+    }
+
+    if (addedExec === 0) {
+      const execTools = ['read', 'write', 'edit', 'bash'].filter((t) =>
+        enabledTools.includes(t as ToolName)
+      ) as ToolName[];
+      const refFile = requestedTargetPath || primaryOutlines[0]?.path;
+      subTasks.push({
+        id: 'exec_auto',
+        title: requestedTargetPath
+          ? `生成代码文件 ${requestedTargetPath}`
+          : wantsFileCreation
+          ? '生成并写入目标代码文件'
+          : '执行代码修改与验证',
+        kind: 'execute',
+        action: 'execute',
+        instruction: refFile
+          ? `Fulfill the user's request ("${rawLatestText}") by writing/creating or updating the target code file on disk (reference/source: ${refFile}). Persist real file changes to the workspace instead of only printing code.`
+          : `Fulfill the user's request ("${rawLatestText}") by writing/creating or modifying the target code file(s) on disk. Persist real file changes to the workspace instead of only printing code.`,
+        tools: execTools,
       });
       addedExec++;
     }
@@ -2555,7 +2830,16 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
 
   // Phase 3: Execute each isolated micro-context sub-task (with up to 2 dynamic follow-up hops)
   const findings: Array<{ title: string; summary: string }> = [];
+  const executedMutations: string[] = [];
+  if (executionPermissionWarning) {
+    findings.push({ title: '文件写入权限提示', summary: executionPermissionWarning });
+  }
   let followUpsUsed = 0;
+
+  const piCaps =
+    params.engine === 'pi-rpc'
+      ? await getPiCapabilities(params.piCommand || 'pi')
+      : new Set<string>();
 
   for (let i = 0; i < subTasks.length; i++) {
     const task = subTasks[i];
@@ -2571,6 +2855,7 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
 
     let subPrompt = '';
     let subTools: ToolName[] = [];
+    let isStructuredExecFallback = false;
 
     if (task.action === 'slice') {
       try {
@@ -2631,20 +2916,46 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
         'Summarize which files matter for the user goal concisely.',
       ].join('\n\n');
     } else {
-      subTools = task.tools && task.tools.length > 0 ? task.tools : [];
+      const configuredTools = task.tools && task.tools.length > 0 ? task.tools : [];
+      isStructuredExecFallback =
+        params.engine === 'pi-rpc' &&
+        effectiveBudget <= 16384 &&
+        !piCaps.has('--no-context-files');
+      subTools = isStructuredExecFallback ? [] : configuredTools;
+
       const compactFindings = truncateTextToTokens(
         findings.map((f, idx) => `${idx + 1}. [${f.title}]\n${f.summary}`).join('\n\n'),
-        Math.max(400, Math.floor(effectiveBudget * 0.22)),
+        Math.min(1350, Math.max(550, Math.floor(effectiveBudget * 0.2))),
         '... [earlier findings trimmed]'
       );
-      subPrompt = [
-        `User Goal: ${truncateTextToTokens(userGoal, 240, '...')}`,
-        compactFindings ? `Prior Findings:\n${compactFindings}` : '',
-        `Execution Sub-task: ${task.instruction}`,
-        'If using `read`, always pass explicit `offset` and `limit<=80`. Perform the action and summarize the outcome concisely.',
-      ]
-        .filter(Boolean)
-        .join('\n\n');
+
+      if (isStructuredExecFallback) {
+        subPrompt = [
+          `Latest Request: ${truncateTextToTokens(rawLatestText, 180, '...')}`,
+          priorPlanDigest ? `<prior_plan>\n${priorPlanDigest}\n</prior_plan>` : '',
+          compactFindings ? `Inspected Code Findings:\n${compactFindings}` : '',
+          `Execution Sub-task: ${task.instruction}`,
+          'Output ONLY valid JSON containing the exact file operations to execute on disk (no markdown chatter outside JSON):',
+          '{"operations":[{"action":"write","path":"relative/path.py","content":"full file content"}],"summary":"what was written"}',
+          'Supported actions: "write" (path + full content), "edit" (path + oldText + newText), "bash" (command).',
+        ]
+          .filter(Boolean)
+          .join('\n\n');
+      } else {
+        const writeHint =
+          !configuredTools.includes('write') && configuredTools.includes('bash')
+            ? 'Note: `write` tool is disabled; to create a new file, use `bash` (e.g., `python3` or `cat <<\'EOF\' > path`).'
+            : 'Use `write` to create new files, `edit` for targeted edits, and `bash` to verify.';
+        subPrompt = [
+          `Latest Request: ${truncateTextToTokens(rawLatestText, 180, '...')}`,
+          priorPlanDigest ? `<prior_plan>\n${priorPlanDigest}\n</prior_plan>` : '',
+          compactFindings ? `Inspected Code Findings:\n${compactFindings}` : '',
+          `Execution Sub-task: ${task.instruction}`,
+          `CRITICAL: You MUST persist changes to disk by calling the enabled tools (${configuredTools.join(', ')}). ${writeHint} Do NOT merely print code in text without calling tools. If calling \`read\`, pass explicit \`offset\` and \`limit<=80\`.`,
+        ]
+          .filter(Boolean)
+          .join('\n\n');
+      }
     }
 
     const estTok = estimateTokens(subPrompt) + 80 + subTools.length * 200;
@@ -2654,15 +2965,28 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
     const subRes = await runIsolatedSubTurn(params, {
       prompt: subPrompt,
       systemPrompt:
-        subTools.length > 0
-          ? buildCompactPiSystemPrompt(subTools, customInstruction)
+        task.kind === 'execute'
+          ? isStructuredExecFallback
+            ? 'You are a precise code-generation executor. Keep internal thinking ultra-brief (<=120 words) and output ONLY the JSON {"operations":[...],"summary":"..."} so the server can write the file(s) to disk.'
+            : buildCompactPiSystemPrompt(subTools, customInstruction)
           : 'You are a focused code-slice analyzer. Keep internal thinking brief (<=120 words) and analyze ONLY the provided lines accurately; never invent unseen code.',
       tools: subTools,
       thinkingLevel: intermediateThinking,
       piThinkingOverride:
-        subTools.length === 0 && effectiveBudget <= 16384 ? 'minimal' : undefined,
-      maxOutputTokens: 1100,
-      forwardToolsToClient: task.kind === 'execute',
+        task.kind === 'execute'
+          ? effectiveBudget <= 8192
+            ? 'low'
+            : undefined
+          : subTools.length === 0 && effectiveBudget <= 16384
+          ? 'minimal'
+          : undefined,
+      maxOutputTokens:
+        task.kind === 'execute'
+          ? effectiveBudget <= 8192
+            ? 2600
+            : 4000
+          : 1100,
+      forwardToolsToClient: task.kind === 'execute' && !isStructuredExecFallback,
     });
     trackSubResult(subRes);
 
@@ -2671,8 +2995,33 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
       return;
     }
 
+    if (task.kind === 'execute') {
+      if (subRes.mutatedTools.length > 0) {
+        for (const m of subRes.mutatedTools) {
+          executedMutations.push(`${m.name}: ${m.summary}`);
+        }
+      } else {
+        const fallbackOps = extractFallbackFileOperations(
+          subRes.text || subRes.thinking,
+          requestedTargetPath
+        );
+        if (fallbackOps.length > 0) {
+          const applied = await runServerExecutedOperations(
+            fallbackOps,
+            enabledTools,
+            signal,
+            emit
+          );
+          for (const m of applied) {
+            subRes.mutatedTools.push(m);
+            executedMutations.push(`${m.name}: ${m.summary}`);
+          }
+        }
+      }
+    }
+
     uiStep.durationMs = Date.now() - stepStart;
-    if (subRes.error && !subRes.text && !subRes.thinking) {
+    if (subRes.error && !subRes.text && !subRes.thinking && subRes.mutatedTools.length === 0) {
       uiStep.status = 'error';
       uiStep.summary = subRes.error;
       findings.push({ title: task.title, summary: `[Step failed: ${subRes.error}]` });
@@ -2685,7 +3034,23 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
             .slice(-6)
             .join('\n')
         : '';
+      const parsedExecSummary =
+        task.kind === 'execute' && isStructuredExecFallback
+          ? (() => {
+              const obj = parseJsonObjectFromText(subRes.text || subRes.thinking);
+              return typeof obj?.summary === 'string' ? obj.summary.trim() : '';
+            })()
+          : '';
       let summaryText =
+        (subRes.mutatedTools.length > 0
+          ? `已执行落盘操作：${subRes.mutatedTools.map((m) => m.summary).join('；')}${
+              parsedExecSummary
+                ? `\n${parsedExecSummary}`
+                : subRes.text && !isStructuredExecFallback
+                ? `\n${truncateTextToTokens(subRes.text, 160, '...')}`
+                : ''
+            }`
+          : '') ||
         subRes.text ||
         (distilledThinking
           ? `[由推理末尾提炼]\n${truncateTextToTokens(distilledThinking, 160, '...')}`
@@ -2784,15 +3149,20 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
           '...'
         )}`
       : '',
+    executedMutations.length > 0
+      ? `<completed_disk_actions>\n${executedMutations.join('\n')}\n</completed_disk_actions>`
+      : '',
     findingsText
-      ? `Distilled Findings from AST-Guided Line-Slice Inspection:\n${truncateTextToTokens(
+      ? `Distilled Findings from AST-Guided Line-Slice Inspection & Execution:\n${truncateTextToTokens(
           findingsText,
           synthFindingBudget,
           '... [findings capped]'
         )}`
       : '',
     customInstruction?.trim() ? `Additional Workspace Rules:\n${customInstruction.trim()}` : '',
-    'Keep internal reasoning concise (<=200 words) so plenty of budget remains for the final answer. Synthesize all verified findings into a clear, actionable, well-structured final response in the same language as the user, citing exact file paths and line ranges.',
+    executedMutations.length > 0
+      ? 'Keep internal reasoning concise (<=150 words). Files have ALREADY been written/updated on disk in <completed_disk_actions>. Summarize the exact created/modified file paths, key changes, and next verification steps concisely in the user language. Do NOT re-print full file code blocks.'
+      : 'Keep internal reasoning concise (<=200 words) so plenty of budget remains for the final answer. Synthesize all verified findings into a clear, actionable, well-structured final response in the same language as the user, citing exact file paths and line ranges.',
   ]
     .filter(Boolean)
     .join('\n\n');

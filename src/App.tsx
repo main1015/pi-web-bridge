@@ -38,7 +38,7 @@ import type {
 } from './types/pi';
 
 const ALL_TOOLS: ToolName[] = ['read', 'write', 'edit', 'bash', 'grep', 'find', 'ls'];
-const COMPACT_TOOLS: ToolName[] = ['read', 'edit', 'bash'];
+const COMPACT_TOOLS: ToolName[] = ['read', 'write', 'edit', 'bash'];
 const READONLY_TOOLS: ToolName[] = ['read', 'grep', 'find', 'ls'];
 
 const DEFAULT_MODEL_SETTINGS: ModelSettings = {
@@ -1506,13 +1506,13 @@ export default function App() {
                         >
                           启用 {detectedContextLimit} 精简预算并重试
                         </button>
-                        {activeSession.enabledTools.length > 3 && (
+                        {activeSession.enabledTools.length > 4 && (
                           <button
                             type="button"
                             onClick={() => void handleRetryWithCompactBudget(detectedContextLimit, true)}
                             className="px-2.5 py-1 rounded-md border border-red-300 dark:border-red-800 bg-white/80 dark:bg-slate-900/70 text-red-800 dark:text-red-200 hover:bg-white dark:hover:bg-slate-900 text-[11px] font-medium transition-colors"
                           >
-                            精简为 3 工具代理并重试
+                            精简为 4 工具代理并重试
                           </button>
                         )}
                       </div>
