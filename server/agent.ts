@@ -32,6 +32,14 @@ import {
   runWorkspaceBash,
   writeWorkspaceFile,
 } from './workspace.ts';
+import {
+  extractFileOutline,
+  extractFileOutlineSync,
+  isCodeProgramFile,
+  searchWorkspaceRag,
+  type FileOutline,
+  type RagFileMatch,
+} from './codeIndex.ts';
 
 function getAiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -317,7 +325,7 @@ function buildCompactPiSystemPrompt(enabledTools: ToolName[], customInstruction?
   const toolList = enabledTools.length > 0 ? enabledTools.join(', ') : 'none (chat only)';
   const lines = [
     `You are Pi, a precise coding agent. Enabled tools: ${toolList}.`,
-    'Be concise. Inspect files before editing; read large files in small chunks (offset/limit<=120) to keep context within budget.',
+    'Be concise. NEVER read an entire large file or call `ls` blindly on large repos: always pass `read` with explicit `offset` and `limit<=80`.',
   ];
   if (customInstruction?.trim()) {
     lines.push(`Workspace rules:\n${customInstruction.trim()}`);
@@ -348,6 +356,16 @@ function formatUserPromptWithFiles(
             snippets.push(
               `<attached_file path="${filePath}" lines="${totalLines}">\n${numbered}\n</attached_file>`
             );
+          } else if (isCodeProgramFile(filePath)) {
+            const outline = extractFileOutlineSync(filePath);
+            const clippedOutline = truncateTextToTokens(
+              outline.rendered,
+              Math.min(520, perFileBudget),
+              '  ... [remaining AST symbols capped]'
+            );
+            snippets.push(
+              `<attached_file path="${filePath}" total_lines="${totalLines}" size_bytes="${size}" mode="ast_outline">\n${clippedOutline}\n</attached_file>\n[AST Auto-Outline: "${filePath}" is a ${totalLines}-line code file. Use \`read\` with explicit \`offset\` and \`limit<=80\` on the [Lstart-Lend] ranges you need rather than reading the whole file.]`
+            );
           } else {
             const preview = readWorkspaceFile(filePath, 1, 20);
             const clippedPreview = truncateTextToTokens(
@@ -356,8 +374,21 @@ function formatUserPromptWithFiles(
               '... [preview truncated]'
             );
             snippets.push(
-              `<attached_file path="${filePath}" total_lines="${totalLines}" size_bytes="${size}" preview_lines="1-20">\n${clippedPreview}\n</attached_file>\n[Context hint: Only a short preview of "${filePath}" is inline. Use \`read\` with offset/limit (e.g. limit=120) to inspect the rest as needed.]`
+              `<attached_file path="${filePath}" total_lines="${totalLines}" size_bytes="${size}" preview_lines="1-20">\n${clippedPreview}\n</attached_file>\n[Context hint: Only a short preview of "${filePath}" is inline. Use \`read\` with offset/limit (e.g. limit=80) to inspect the rest as needed.]`
             );
+          }
+        } else if (isCodeProgramFile(filePath)) {
+          const info = readWorkspaceFile(filePath, 1, 45);
+          if (info.totalLines <= 45 && estimateTokens(info.numbered) <= perFileBudget) {
+            snippets.push(`<attached_file path="${filePath}">\n${info.numbered}\n</attached_file>`);
+          } else {
+            const outline = extractFileOutlineSync(filePath);
+            const clippedOutline = truncateTextToTokens(
+              outline.rendered,
+              perFileBudget,
+              '  ... [AST outline capped]'
+            );
+            snippets.push(`<attached_file path="${filePath}" mode="ast_outline">\n${clippedOutline}\n</attached_file>`);
           }
         } else {
           const { numbered, totalLines } = readWorkspaceFile(filePath, 1, 200);
@@ -403,9 +434,40 @@ async function executeTool(
     switch (name) {
       case 'read': {
         const filePath = String(args.path ?? '');
+        const hasExplicitRange =
+          typeof args.offset === 'number' || typeof args.limit === 'number';
         const offset = typeof args.offset === 'number' ? args.offset : 1;
         const limit = typeof args.limit === 'number' ? args.limit : defaultReadLimit;
         const res = readWorkspaceFile(filePath, offset, limit);
+
+        // Automatically return AST outline + compact head slice when reading an un-ranged large code file
+        if (!hasExplicitRange && isCodeProgramFile(filePath) && res.totalLines > 85) {
+          try {
+            const outline = await extractFileOutline(filePath);
+            const head = readWorkspaceFile(filePath, 1, 30);
+            const boundedOutline = truncateTextToTokens(
+              outline.rendered,
+              900,
+              '  ... [remaining AST symbols capped]'
+            );
+            return {
+              output: [
+                `[AST Auto-Outline for "${filePath}" (${res.totalLines} lines, ${res.size} bytes)]`,
+                boundedOutline,
+                '',
+                `Head preview (L1-30):`,
+                head.numbered,
+                '',
+                `Note: To avoid overflowing context, call \`read\` with explicit \`offset\` and \`limit\` (<=80) on the specific [Lstart-Lend] range(s) you want to inspect.`,
+              ].join('\n'),
+              status: 'done',
+              mutated: false,
+            };
+          } catch {
+            // Fall back to regular read output if AST extraction fails
+          }
+        }
+
         return {
           output: `File: ${filePath} (${res.totalLines} lines, ${res.size} bytes)\n${res.numbered}`,
           status: 'done',
@@ -1852,10 +1914,11 @@ interface PlannedSubTask {
   id: string;
   title: string;
   kind: 'inspect' | 'execute';
-  action: 'chunk' | 'inspect_file' | 'grep' | 'list_dir' | 'execute';
+  action: 'slice' | 'grep' | 'list_dir' | 'execute';
   path?: string;
   startLine?: number;
-  lines?: number;
+  endLine?: number;
+  reason?: string;
   pattern?: string;
   instruction: string;
   tools?: ToolName[];
@@ -1894,6 +1957,109 @@ function parseJsonObjectFromText(raw: string): Record<string, unknown> | null {
   }
 }
 
+function normalizeRequestedSlice(
+  relPath: string,
+  rawStart: number,
+  rawEnd: number,
+  totalLines: number,
+  maxChunkLines: number
+): Array<{ startLine: number; endLine: number }> {
+  const safeTotal = Math.max(1, totalLines);
+  const start = Math.max(1, Math.min(safeTotal, Math.floor(rawStart || 1)));
+  const end = Math.max(start, Math.min(safeTotal, Math.floor(rawEnd || start + maxChunkLines - 1)));
+  const out: Array<{ startLine: number; endLine: number }> = [];
+  let cursor = start;
+  while (cursor <= end && out.length < 2) {
+    const winEnd = Math.min(end, cursor + maxChunkLines - 1);
+    out.push({ startLine: cursor, endLine: winEnd });
+    cursor = winEnd + 1;
+  }
+  return out;
+}
+
+function buildFallbackSlicesFromOutline(
+  outline: FileOutline,
+  maxChunkLines: number
+): Array<{ startLine: number; endLine: number; reason: string }> {
+  const picked: Array<{ startLine: number; endLine: number; reason: string }> = [];
+  const total = Math.max(1, outline.totalLines);
+
+  if (outline.symbols.length === 0) {
+    picked.push({
+      startLine: 1,
+      endLine: Math.min(total, maxChunkLines),
+      reason: '文件首段概览（未检测到顶层 AST 符号）',
+    });
+    return picked;
+  }
+
+  // Prioritize routes, top-level functions, classes, and __main__
+  const priorityScore = (kind: string, name: string) => {
+    if (kind === 'route') return 100;
+    if (name === '__main__' || name === 'main') return 90;
+    if (kind === 'function') return 70;
+    if (kind === 'class') return 60;
+    if (kind === 'method') return 40;
+    return 20;
+  };
+
+  const ranked = [...outline.symbols].sort(
+    (a, b) => priorityScore(b.kind, b.name) - priorityScore(a.kind, a.name) || a.startLine - b.startLine
+  );
+
+  for (const sym of ranked) {
+    if (picked.length >= 3) break;
+    const s = Math.max(1, sym.startLine);
+    const e = Math.min(total, Math.min(sym.endLine, s + maxChunkLines - 1));
+    const overlaps = picked.some((p) => !(e < p.startLine || s > p.endLine));
+    if (overlaps) continue;
+    picked.push({
+      startLine: s,
+      endLine: e,
+      reason: `AST 关键符号 ${sym.name}`,
+    });
+  }
+
+  return picked;
+}
+
+function extractFollowUpSlice(
+  text: string,
+  maxChunkLines: number
+): { cleanedText: string; followUp?: { path: string; startLine: number; endLine: number; reason: string } } {
+  const match = /(?:^|\n)FOLLOW_UP:\s*(\{[^\n]*\})\s*$/i.exec(text.trim());
+  if (!match) {
+    return { cleanedText: text.trim() };
+  }
+  const cleanedText = text.trim().slice(0, match.index).trim();
+  try {
+    const parsed = JSON.parse(match[1]) as {
+      path?: unknown;
+      startLine?: unknown;
+      endLine?: unknown;
+      reason?: unknown;
+    };
+    const rel = typeof parsed.path === 'string' ? parsed.path.trim() : '';
+    if (!rel) return { cleanedText };
+    const abs = resolveSafePath(rel);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) return { cleanedText };
+    const info = readWorkspaceFile(rel, 1, 1);
+    const s = Math.max(1, Math.min(info.totalLines, Number(parsed.startLine) || 1));
+    const rawE = Number(parsed.endLine) || s + maxChunkLines - 1;
+    const e = Math.max(s, Math.min(info.totalLines, s + maxChunkLines - 1, rawE));
+    const reason =
+      typeof parsed.reason === 'string' && parsed.reason.trim()
+        ? parsed.reason.trim()
+        : '按符号调用链补充精读';
+    return {
+      cleanedText,
+      followUp: { path: rel, startLine: s, endLine: e, reason },
+    };
+  } catch {
+    return { cleanedText };
+  }
+}
+
 async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
   const { messages, enabledTools, contextBudget = 0, customInstruction, signal, emit } = params;
 
@@ -1913,21 +2079,25 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
   let userGoal = latestUserMsg.content.trim();
   const targetFiles = [...(latestUserMsg.attachedFiles ?? [])];
 
-  // If user sends a short follow-up like "在看看", inherit attached files & context from prior user turn
+  // If user sends a short follow-up (e.g. "在看看" / "那怎么改"), walk back to gather attached files & main goal
   if (userGoal.length <= 36) {
+    let substantiveGoal = '';
     for (let i = latestUserIdx - 1; i >= 0; i--) {
-      if (messages[i].role === 'user') {
-        const prevUser = messages[i];
-        if (targetFiles.length === 0 && prevUser.attachedFiles?.length) {
-          for (const f of prevUser.attachedFiles) {
-            if (!targetFiles.includes(f)) targetFiles.push(f);
-          }
+      if (messages[i].role !== 'user') continue;
+      const prevUser = messages[i];
+      if (targetFiles.length === 0 && prevUser.attachedFiles?.length) {
+        for (const f of prevUser.attachedFiles) {
+          if (!targetFiles.includes(f)) targetFiles.push(f);
         }
-        if (prevUser.content.trim()) {
-          userGoal = `${prevUser.content.trim()}\n（用户追问：${userGoal}）`;
-        }
-        break;
       }
+      const prevContent = prevUser.content.trim();
+      if (!substantiveGoal && prevContent.length > 20) {
+        substantiveGoal = prevContent;
+      }
+      if (targetFiles.length > 0 && substantiveGoal) break;
+    }
+    if (substantiveGoal) {
+      userGoal = `${substantiveGoal}\n（用户追问：${userGoal}）`;
     }
   }
 
@@ -1951,7 +2121,7 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
   }
 
   const effectiveBudget = contextBudget > 0 ? contextBudget : 8192;
-  const maxChunkLines = effectiveBudget <= 8192 ? 85 : effectiveBudget <= 16384 ? 130 : 180;
+  const maxChunkLines = effectiveBudget <= 8192 ? 80 : effectiveBudget <= 16384 ? 120 : 170;
   const maxChunkTokens = effectiveBudget <= 8192 ? 1050 : effectiveBudget <= 16384 ? 1700 : 2500;
   const intermediateThinking: ThinkingOption = effectiveBudget <= 16384 ? 'LOW' : params.thinkingLevel;
   const synthThinking: ThinkingOption =
@@ -1985,30 +2155,12 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
     } satisfies EngineTrace);
   };
 
-  // Phase 1: Deterministic workspace snapshot & file chunk calculation (0 tokens)
-  const fileMetaList: Array<{ path: string; totalLines: number; size: number }> = [];
-  for (const f of targetFiles.slice(0, 3)) {
-    try {
-      const info = readWorkspaceFile(f, 1, 1);
-      fileMetaList.push({ path: f, totalLines: info.totalLines, size: info.size });
-    } catch {
-      // ignore missing file
-    }
-  }
-
-  let topDirEntries: string[] = [];
-  try {
-    topDirEntries = listWorkspaceDir('.').slice(0, 30);
-  } catch {
-    topDirEntries = [];
-  }
-
   const steps: DecomposedStep[] = [
     {
-      id: 'step_plan',
+      id: 'step_index',
       index: 1,
-      total: 2,
-      title: '拆解任务并划分上下文分片',
+      total: 3,
+      title: 'AST 语法树大纲提取与本地 RAG 检索',
       kind: 'plan',
       status: 'running',
     },
@@ -2023,31 +2175,111 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
   };
   emitPlan();
 
-  // Run lightweight Planner (no tools, small prompt) to see if extra files / edits are needed
-  const planStart = Date.now();
+  // Phase 1: Zero-token server-side AST Outline + Local RAG Retrieval
+  const indexStart = Date.now();
+  const primaryOutlines: FileOutline[] = [];
+  for (const f of targetFiles.slice(0, 3)) {
+    try {
+      primaryOutlines.push(await extractFileOutline(f));
+    } catch {
+      // ignore missing file
+    }
+  }
+
+  let ragMatches: RagFileMatch[] = [];
+  try {
+    ragMatches = await searchWorkspaceRag(
+      userGoal,
+      primaryOutlines.map((o) => o.path),
+      3
+    );
+  } catch {
+    ragMatches = [];
+  }
+
+  let topDirEntries: string[] = [];
+  try {
+    topDirEntries = listWorkspaceDir('.').slice(0, 24);
+  } catch {
+    topDirEntries = [];
+  }
+
+  const allOutlines = new Map<string, FileOutline>();
+  for (const o of primaryOutlines) allOutlines.set(o.path, o);
+  for (const m of ragMatches) {
+    if (!allOutlines.has(m.path)) allOutlines.set(m.path, m.outline);
+  }
+
+  const totalSymbols = Array.from(allOutlines.values()).reduce(
+    (sum, o) => sum + o.symbols.length,
+    0
+  );
+  steps[0].status = 'done';
+  steps[0].durationMs = Date.now() - indexStart;
+  steps[0].estimatedTokens = 0;
+  steps[0].summary = `已提取 ${allOutlines.size} 个文件 AST 大纲（${totalSymbols} 个符号）及 ${ragMatches.length} 份 RAG 关联命中（0 LLM Token）`;
+
+  const planStep: DecomposedStep = {
+    id: 'step_plan',
+    index: 2,
+    total: 3,
+    title: '模型基于 AST 大纲自主决策待读行段',
+    kind: 'plan',
+    status: 'running',
+  };
+  steps.push(planStep);
+  emitPlan();
+
+  // Build bounded AST + RAG context for the model to choose line slices itself
+  const outlineBudget = Math.max(700, Math.floor(effectiveBudget * 0.14));
+  const outlineBlocks: string[] = [];
+  const perOutlineCap = Math.max(220, Math.floor(outlineBudget / Math.max(1, allOutlines.size)));
+  for (const outline of allOutlines.values()) {
+    outlineBlocks.push(
+      truncateTextToTokens(outline.rendered, perOutlineCap, '  ... [remaining outline symbols capped]')
+    );
+  }
+
+  const ragHitsText = ragMatches
+    .map((m) => {
+      const linesStr = m.matchedLines
+        .map((l) => `L${l.line}: ${l.preview}`)
+        .join(' | ');
+      return `- ${m.path} (score ${m.score}): ${linesStr || 'outline matched'}`;
+    })
+    .join('\n');
+
   const canModifyOrRun = enabledTools.some((t) => t === 'write' || t === 'edit' || t === 'bash');
   const plannerPrompt = [
-    `User goal: ${truncateTextToTokens(userGoal, 360, '...')}`,
-    fileMetaList.length > 0
-      ? `Primary target files (will already be read in line chunks): ${fileMetaList
-          .map((f) => `${f.path} (${f.totalLines} lines)`)
-          .join(', ')}`
-      : 'Primary target files: none explicitly attached',
-    topDirEntries.length > 0
-      ? `Workspace top-level entries (${topDirEntries.length}): ${topDirEntries.join(', ')}`
+    `User Goal: ${truncateTextToTokens(userGoal, 280, '...')}`,
+    outlineBlocks.length > 0
+      ? `<ast_outlines>\n${truncateTextToTokens(
+          outlineBlocks.join('\n\n'),
+          outlineBudget,
+          '... [outlines capped]'
+        )}\n</ast_outlines>`
+      : `Workspace top-level entries: ${topDirEntries.join(', ') || '(empty)'}`,
+    ragHitsText
+      ? `<rag_hits>\n${truncateTextToTokens(ragHitsText, 260, '...')}\n</rag_hits>`
       : '',
-    `Enabled tools: ${enabledTools.join(', ') || 'none'}`,
+    `Enabled execution tools: ${enabledTools.join(', ') || 'none'}`,
     '',
-    'Output ONLY a compact JSON object to plan up to 2 extra file slice reads or grep queries (if needed beyond primary target files) and up to 2 execute tasks (ONLY if user explicitly asked to modify files or run commands):',
-    '{"extraFiles":[{"path":"relative/path","startLine":1,"lines":70,"reason":"..."}],"grepQueries":[{"pattern":"keyword","path":"."}],"executeTasks":[{"title":"...","instruction":"...","tools":["read","edit","bash"]}]}',
+    `Select ONLY the specific [startLine..endLine] code slices from <ast_outlines> or <rag_hits> you need to read to answer the goal (up to 5 slices; each slice ideally <= ${maxChunkLines} lines).`,
+    'Output ONLY strict compact JSON:',
+    '{"slices":[{"path":"relative/path.py","startLine":120,"endLine":180,"reason":"why this range"}],"grepQueries":[{"pattern":"keyword","path":"."}],"executeTasks":[{"title":"...","instruction":"...","tools":["read","edit"]}]}',
+    'Include "executeTasks" ONLY if the user explicitly requested editing files or running commands (not just asking for a plan/review).',
   ]
     .filter(Boolean)
     .join('\n');
 
+  const planStart = Date.now();
+  planStep.estimatedTokens = estimateTokens(plannerPrompt) + 120;
+  emitPlan();
+
   const planRes = await runIsolatedSubTurn(params, {
     prompt: plannerPrompt,
     systemPrompt:
-      'You are a task decomposition planner for a strict 8K-context model. Return strictly valid compact JSON only.',
+      'You are a modern IDE code-navigation planner. Use the AST symbol line spans [Lstart-Lend] and RAG hits to choose ONLY the exact line ranges needed. Return compact valid JSON only.',
     tools: [],
     thinkingLevel: 'LOW',
   });
@@ -2058,11 +2290,10 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
     return;
   }
 
-  // Hard failure (e.g. binary missing / auth error) on first call -> abort early
   if (planRes.error && !planRes.text) {
-    steps[0].status = 'error';
-    steps[0].summary = planRes.error;
-    steps[0].durationMs = Date.now() - planStart;
+    planStep.status = 'error';
+    planStep.summary = planRes.error;
+    planStep.durationMs = Date.now() - planStart;
     emitPlan();
     emit('error', { message: planRes.error });
     emit('done', { aborted: false });
@@ -2071,81 +2302,83 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
 
   const parsedPlan = parseJsonObjectFromText(planRes.text) ?? {};
 
-  // Build executable sub-task queue
+  // Phase 2: Build validated slice sub-tasks from the model's autonomous AST decisions
   const subTasks: PlannedSubTask[] = [];
+  const seenSlices: Array<{ path: string; startLine: number; endLine: number }> = [];
 
-  // 1) Deterministic bounded line chunks for each primary target file
-  for (const fm of fileMetaList) {
-    const total = Math.max(1, fm.totalLines);
-    const maxChunks = 5;
-    let offset = 1;
-    let chunkCount = 0;
-    while (offset <= total && chunkCount < maxChunks) {
-      const endLine = Math.min(total, offset + maxChunkLines - 1);
-      subTasks.push({
-        id: `chunk_${fm.path}_${offset}`,
-        title: `分片分析 ${fm.path} (${offset}-${endLine} 行 / 共 ${total} 行)`,
-        kind: 'inspect',
-        action: 'chunk',
-        path: fm.path,
-        startLine: offset,
-        lines: maxChunkLines,
-        instruction: `Analyze lines ${offset}-${endLine} of "${fm.path}" for the user goal. Extract concrete symbols, logic, dependencies, inputs/outputs, and required changes.`,
-      });
-      offset += maxChunkLines;
-      chunkCount++;
+  const pushValidatedSlice = (
+    relPath: string,
+    rawStart: number,
+    rawEnd: number,
+    reason: string,
+    maxTotalSlices = 6
+  ) => {
+    if (subTasks.filter((t) => t.action === 'slice').length >= maxTotalSlices) return;
+    let totalLines = allOutlines.get(relPath)?.totalLines;
+    if (!totalLines) {
+      try {
+        const abs = resolveSafePath(relPath);
+        if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) return;
+        totalLines = readWorkspaceFile(relPath, 1, 1).totalLines;
+      } catch {
+        return;
+      }
     }
-    // If file is longer than 5 chunks, also sample the tail entry section
-    if (offset <= total) {
-      const tailStart = Math.max(offset, total - maxChunkLines + 1);
+    const windows = normalizeRequestedSlice(relPath, rawStart, rawEnd, totalLines, maxChunkLines);
+    for (const win of windows) {
+      if (subTasks.filter((t) => t.action === 'slice').length >= maxTotalSlices) break;
+      const duplicate = seenSlices.some(
+        (s) =>
+          s.path === relPath &&
+          win.startLine >= s.startLine &&
+          win.endLine <= s.endLine
+      );
+      if (duplicate) continue;
+      seenSlices.push({ path: relPath, startLine: win.startLine, endLine: win.endLine });
       subTasks.push({
-        id: `chunk_${fm.path}_tail`,
-        title: `分片分析 ${fm.path} 末尾 (${tailStart}-${total} 行)`,
+        id: `slice_${subTasks.length}_${relPath}_${win.startLine}`,
+        title: `精读 ${relPath} (L${win.startLine}-${win.endLine})`,
         kind: 'inspect',
-        action: 'chunk',
-        path: fm.path,
-        startLine: tailStart,
-        lines: maxChunkLines,
-        instruction: `Analyze tail lines ${tailStart}-${total} of "${fm.path}" (entrypoints, CLI/main flow, exports).`,
+        action: 'slice',
+        path: relPath,
+        startLine: win.startLine,
+        endLine: win.endLine,
+        reason,
+        instruction: `Inspect ${relPath} lines ${win.startLine}-${win.endLine} (${reason}) for the user goal.`,
       });
     }
-  }
+  };
 
-  // 2) Bounded extra file slices or grep queries suggested by Planner
-  const extraFiles = Array.isArray(parsedPlan.extraFiles) ? parsedPlan.extraFiles : [];
-  let addedExtras = 0;
-  for (const item of extraFiles) {
-    if (addedExtras >= 2) break;
+  const modelSlices = Array.isArray(parsedPlan.slices) ? parsedPlan.slices : [];
+  for (const item of modelSlices) {
     if (!item || typeof item !== 'object') continue;
-    const rec = item as { path?: unknown; startLine?: unknown; lines?: unknown; reason?: unknown };
+    const rec = item as { path?: unknown; startLine?: unknown; endLine?: unknown; reason?: unknown };
     const rel = typeof rec.path === 'string' ? rec.path.trim() : '';
-    if (!rel || fileMetaList.some((f) => f.path === rel)) continue;
-    try {
-      const abs = resolveSafePath(rel);
-      if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
-      const startLine = Math.max(1, Number(rec.startLine) || 1);
-      const lineCount = Math.min(maxChunkLines, Math.max(30, Number(rec.lines) || 70));
-      const reason = typeof rec.reason === 'string' && rec.reason.trim() ? rec.reason.trim() : '关联上下文';
-      subTasks.push({
-        id: `extra_${addedExtras}_${rel}`,
-        title: `检查关联文件 ${rel} (${startLine}-${startLine + lineCount - 1} 行)`,
-        kind: 'inspect',
-        action: 'inspect_file',
-        path: rel,
-        startLine,
-        lines: lineCount,
-        instruction: `Inspect lines ${startLine}-${startLine + lineCount - 1} of "${rel}" (${reason}) for relevance to the user goal.`,
-      });
-      addedExtras++;
-    } catch {
-      // ignore invalid path
+    if (!rel) continue;
+    const startLine = Number(rec.startLine) || 1;
+    const endLine = Number(rec.endLine) || startLine + maxChunkLines - 1;
+    const reason =
+      typeof rec.reason === 'string' && rec.reason.trim()
+        ? rec.reason.trim()
+        : '模型基于 AST 大纲选定片段';
+    pushValidatedSlice(rel, startLine, endLine, reason, 5);
+  }
+
+  // Ensure every primary attached file gets at least its top-ranked AST symbol slices if model omitted it or returned invalid JSON
+  for (const primary of primaryOutlines) {
+    const hasPrimarySlice = seenSlices.some((s) => s.path === primary.path);
+    if (!hasPrimarySlice) {
+      for (const fb of buildFallbackSlicesFromOutline(primary, maxChunkLines)) {
+        pushValidatedSlice(primary.path, fb.startLine, fb.endLine, fb.reason, 6);
+      }
     }
   }
 
+  // Optional bounded grep queries suggested by planner
   const grepQueries = Array.isArray(parsedPlan.grepQueries) ? parsedPlan.grepQueries : [];
   let addedGreps = 0;
   for (const gq of grepQueries) {
-    if (addedGreps >= 2) break;
+    if (addedGreps >= 1) break;
     if (!gq || typeof gq !== 'object') continue;
     const rec = gq as { pattern?: unknown; path?: unknown };
     const pattern = typeof rec.pattern === 'string' ? rec.pattern.trim() : '';
@@ -2153,7 +2386,7 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
     const targetPath = typeof rec.path === 'string' && rec.path.trim() ? rec.path.trim() : '.';
     subTasks.push({
       id: `grep_${addedGreps}`,
-      title: `检索关键词 "${pattern}" (${targetPath})`,
+      title: `精确检索 "${pattern}" (${targetPath})`,
       kind: 'inspect',
       action: 'grep',
       pattern,
@@ -2163,7 +2396,6 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
     addedGreps++;
   }
 
-  // Fallback if no file attached and planner returned no extra inspects
   if (subTasks.length === 0 && topDirEntries.length > 0) {
     subTasks.push({
       id: 'dir_overview',
@@ -2175,11 +2407,13 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
     });
   }
 
-  // 3) Optional execute tasks ONLY if user requested changes/run and write/edit/bash enabled
-  const rawExecTasks = canModifyOrRun && Array.isArray(parsedPlan.executeTasks) ? parsedPlan.executeTasks : [];
-  const wantsExecution = /(?:修改|改写|重构代码|新增|创建|写入|修复|运行|执行|测试|edit|write|create|fix|run|test)/i.test(
-    userGoal
-  ) && !/(?:方案|怎么修改|如何修改|建议|思路|plan|how to)/i.test(userGoal);
+  // Optional execute tasks ONLY if user requested changes/run and write/edit/bash enabled
+  const rawExecTasks =
+    canModifyOrRun && Array.isArray(parsedPlan.executeTasks) ? parsedPlan.executeTasks : [];
+  const wantsExecution =
+    /(?:修改|改写|重构代码|新增|创建|写入|修复|运行|执行|测试|edit|write|create|fix|run|test)/i.test(
+      userGoal
+    ) && !/(?:方案|怎么修改|如何修改|建议|思路|plan|how to)/i.test(userGoal);
 
   if (wantsExecution) {
     let addedExec = 0;
@@ -2187,8 +2421,10 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
       if (addedExec >= 2) break;
       if (!et || typeof et !== 'object') continue;
       const rec = et as { title?: unknown; instruction?: unknown; tools?: unknown };
-      const title = typeof rec.title === 'string' && rec.title.trim() ? rec.title.trim() : '执行代码修改或验证';
-      const instr = typeof rec.instruction === 'string' && rec.instruction.trim() ? rec.instruction.trim() : title;
+      const title =
+        typeof rec.title === 'string' && rec.title.trim() ? rec.title.trim() : '执行代码修改或验证';
+      const instr =
+        typeof rec.instruction === 'string' && rec.instruction.trim() ? rec.instruction.trim() : title;
       const reqTools = Array.isArray(rec.tools)
         ? (rec.tools.filter((t) => typeof t === 'string' && enabledTools.includes(t as ToolName)) as ToolName[])
         : [];
@@ -2208,10 +2444,16 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
     }
   }
 
-  // Populate steps array
-  steps[0].status = 'done';
-  steps[0].durationMs = Date.now() - planStart;
-  steps[0].summary = `已拆分为 ${subTasks.length} 个独立微上下文子步骤 + 最终汇总`;
+  const sliceSummaryList = subTasks
+    .filter((t) => t.action === 'slice')
+    .map((t) => `${t.path}:L${t.startLine}-${t.endLine}`);
+
+  planStep.status = 'done';
+  planStep.durationMs = Date.now() - planStart;
+  planStep.summary =
+    sliceSummaryList.length > 0
+      ? `模型选定 ${sliceSummaryList.length} 段按需精读切片（${sliceSummaryList.join('、')}）`
+      : `已规划 ${subTasks.length} 个独立微上下文子步骤`;
 
   for (const task of subTasks) {
     steps.push({
@@ -2228,16 +2470,33 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
     id: synthStepId,
     index: steps.length + 1,
     total: 0,
-    title: '汇总各分步结论并生成完整回答',
+    title: '汇总各片段结论并生成完整回答',
     kind: 'synthesize',
     status: 'pending',
   });
   emitPlan();
 
-  // Phase 2: Execute each isolated micro-context sub-task
-  const findings: Array<{ title: string; summary: string }> = [];
+  // Compact symbol directory so slice sub-agents can request a 1-hop follow-up slice if needed
+  const compactDirectory = truncateTextToTokens(
+    Array.from(allOutlines.values())
+      .map(
+        (o) =>
+          `${o.path}: ${o.symbols
+            .slice(0, 12)
+            .map((s) => `${s.name}[L${s.startLine}-${s.endLine}]`)
+            .join(', ')}`
+      )
+      .join('\n'),
+    170,
+    '...'
+  );
 
-  for (const task of subTasks) {
+  // Phase 3: Execute each isolated micro-context sub-task (with up to 2 dynamic follow-up hops)
+  const findings: Array<{ title: string; summary: string }> = [];
+  let followUpsUsed = 0;
+
+  for (let i = 0; i < subTasks.length; i++) {
+    const task = subTasks[i];
     if (signal.aborted) {
       emit('done', { aborted: true });
       return;
@@ -2251,43 +2510,50 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
     let subPrompt = '';
     let subTools: ToolName[] = [];
 
-    if (task.action === 'chunk' || task.action === 'inspect_file') {
+    if (task.action === 'slice') {
       try {
-        const res = readWorkspaceFile(task.path!, task.startLine ?? 1, task.lines ?? maxChunkLines);
+        const lineCount = Math.max(1, (task.endLine ?? 1) - (task.startLine ?? 1) + 1);
+        const res = readWorkspaceFile(task.path!, task.startLine ?? 1, lineCount);
         const boundedSlice = truncateTextToTokens(
           res.numbered,
           maxChunkTokens,
-          '... [chunk capped to fit context budget]'
+          '... [slice capped to fit context budget]'
         );
         subPrompt = [
-          `User Goal: ${truncateTextToTokens(userGoal, 220, '...')}`,
-          `Sub-task: ${task.instruction}`,
-          `<file_slice path="${task.path}" total_lines="${res.totalLines}">`,
+          `User Goal: ${truncateTextToTokens(userGoal, 200, '...')}`,
+          `Selected Reason: ${task.reason || 'relevant code section'}`,
+          compactDirectory && followUpsUsed < 2 ? `Available AST Symbols:\n${compactDirectory}` : '',
+          `<code_slice path="${task.path}" lines="${task.startLine}-${task.endLine}" total_lines="${res.totalLines}">`,
           boundedSlice,
-          '</file_slice>',
-          'Respond with concise, high-signal bullet points (<= 180 words) covering exact function/class names, parameters, behavior, and findings relevant to the user goal.',
-        ].join('\n\n');
+          '</code_slice>',
+          'Summarize concrete behavior, symbols, parameters, and exact changes needed in concise bullets (<= 170 words).',
+          followUpsUsed < 2
+            ? 'If this slice calls an uninspected symbol from Available AST Symbols that is critical, optionally end with a single line: FOLLOW_UP: {"path":"...","startLine":1,"endLine":60,"reason":"..."}'
+            : '',
+        ]
+          .filter(Boolean)
+          .join('\n\n');
       } catch (err) {
         uiStep.status = 'error';
-        uiStep.summary = err instanceof Error ? err.message : '读取分片失败';
+        uiStep.summary = err instanceof Error ? err.message : '读取代码片段失败';
         uiStep.durationMs = Date.now() - stepStart;
         emitPlan();
         continue;
       }
     } else if (task.action === 'grep') {
       try {
-        const matches = grepWorkspace(task.pattern!, task.path || '.').slice(0, 25);
+        const matches = grepWorkspace(task.pattern!, task.path || '.').slice(0, 20);
         const matchText =
           matches.length > 0
             ? truncateTextToTokens(matches.join('\n'), maxChunkTokens, '... [matches capped]')
             : '(no matches found)';
         subPrompt = [
-          `User Goal: ${truncateTextToTokens(userGoal, 220, '...')}`,
+          `User Goal: ${truncateTextToTokens(userGoal, 200, '...')}`,
           `Sub-task: ${task.instruction}`,
           `<grep_results pattern="${task.pattern}" path="${task.path || '.'}">`,
           matchText,
           '</grep_results>',
-          'Summarize the relevant matches concisely (<= 150 words).',
+          'Summarize the relevant matches concisely (<= 140 words).',
         ].join('\n\n');
       } catch (err) {
         uiStep.status = 'error';
@@ -2298,12 +2564,11 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
       }
     } else if (task.action === 'list_dir') {
       subPrompt = [
-        `User Goal: ${truncateTextToTokens(userGoal, 240, '...')}`,
+        `User Goal: ${truncateTextToTokens(userGoal, 220, '...')}`,
         `Workspace top-level entries:\n${topDirEntries.join('\n')}`,
-        'Summarize how to approach this workspace for the user goal concisely.',
+        'Summarize which files matter for the user goal concisely.',
       ].join('\n\n');
     } else {
-      // Execute task (isolated fresh context with minimal required tools + findings summary)
       subTools = task.tools && task.tools.length > 0 ? task.tools : [];
       const compactFindings = truncateTextToTokens(
         findings.map((f, idx) => `${idx + 1}. [${f.title}]\n${f.summary}`).join('\n\n'),
@@ -2311,10 +2576,10 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
         '... [earlier findings trimmed]'
       );
       subPrompt = [
-        `User Goal: ${truncateTextToTokens(userGoal, 260, '...')}`,
+        `User Goal: ${truncateTextToTokens(userGoal, 240, '...')}`,
         compactFindings ? `Prior Findings:\n${compactFindings}` : '',
         `Execution Sub-task: ${task.instruction}`,
-        'If using `read`, always pass small offset and limit<=80 so you never exceed context limits. Perform the action and summarize the outcome concisely.',
+        'If using `read`, always pass explicit `offset` and `limit<=80`. Perform the action and summarize the outcome concisely.',
       ]
         .filter(Boolean)
         .join('\n\n');
@@ -2329,7 +2594,7 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
       systemPrompt:
         subTools.length > 0
           ? buildCompactPiSystemPrompt(subTools, customInstruction)
-          : 'You are a focused code-analysis sub-agent. Analyze ONLY the provided snippet concisely and accurately. Do not invent unseen code.',
+          : 'You are a focused code-slice analyzer. Analyze ONLY the provided lines accurately; never invent unseen code.',
       tools: subTools,
       thinkingLevel: intermediateThinking,
       forwardToolsToClient: task.kind === 'execute',
@@ -2347,15 +2612,62 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
       uiStep.summary = subRes.error;
       findings.push({ title: task.title, summary: `[Step failed: ${subRes.error}]` });
     } else {
+      let summaryText = subRes.text || '(无输出)';
+      if (task.action === 'slice' && followUpsUsed < 2) {
+        const extracted = extractFollowUpSlice(summaryText, maxChunkLines);
+        summaryText = extracted.cleanedText || summaryText;
+        if (extracted.followUp) {
+          const fu = extracted.followUp;
+          const alreadySeen = seenSlices.some(
+            (s) => s.path === fu.path && fu.startLine >= s.startLine && fu.endLine <= s.endLine
+          );
+          if (!alreadySeen) {
+            followUpsUsed++;
+            seenSlices.push({ path: fu.path, startLine: fu.startLine, endLine: fu.endLine });
+            const fuTask: PlannedSubTask = {
+              id: `followup_${followUpsUsed}_${fu.path}_${fu.startLine}`,
+              title: `追踪精读 ${fu.path} (L${fu.startLine}-${fu.endLine})`,
+              kind: 'inspect',
+              action: 'slice',
+              path: fu.path,
+              startLine: fu.startLine,
+              endLine: fu.endLine,
+              reason: fu.reason,
+              instruction: `Follow-up inspect ${fu.path} lines ${fu.startLine}-${fu.endLine} (${fu.reason}).`,
+            };
+            // Insert before execute tasks (or at end of inspect queue)
+            const insertIdx = subTasks.findIndex((t, idx) => idx > i && t.kind === 'execute');
+            const taskInsertPos = insertIdx === -1 ? subTasks.length : insertIdx;
+            subTasks.splice(taskInsertPos, 0, fuTask);
+
+            const uiInsertPos = steps.findIndex(
+              (s) => s.id === synthStepId || s.kind === 'execute'
+            );
+            const newUiStep: DecomposedStep = {
+              id: fuTask.id,
+              index: 0,
+              total: 0,
+              title: fuTask.title,
+              kind: 'inspect',
+              status: 'pending',
+            };
+            if (uiInsertPos === -1) {
+              steps.push(newUiStep);
+            } else {
+              steps.splice(uiInsertPos, 0, newUiStep);
+            }
+          }
+        }
+      }
       uiStep.status = 'done';
-      const clippedSummary = truncateTextToTokens(subRes.text || '(无输出)', 260, '...');
+      const clippedSummary = truncateTextToTokens(summaryText, 260, '...');
       uiStep.summary = clippedSummary;
       findings.push({ title: task.title, summary: clippedSummary });
     }
     emitPlan();
   }
 
-  // Phase 3: Final Synthesis in a clean isolated context (--no-tools)
+  // Phase 4: Final Synthesis in a clean isolated context (--no-tools)
   if (signal.aborted) {
     emit('done', { aborted: true });
     return;
@@ -2376,16 +2688,25 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
     .join('\n\n');
 
   const synthPrompt = [
-    `User Request:\n${truncateTextToTokens(userGoal, 360, '...')}`,
+    `User Request:\n${truncateTextToTokens(userGoal, 320, '...')}`,
+    outlineBlocks.length > 0
+      ? `AST File Map:\n${truncateTextToTokens(
+          Array.from(allOutlines.values())
+            .map((o) => `${o.path} (${o.totalLines} lines, ${o.symbols.length} symbols)`)
+            .join(', '),
+          160,
+          '...'
+        )}`
+      : '',
     findingsText
-      ? `Distilled Findings from Multi-Step Inspection:\n${truncateTextToTokens(
+      ? `Distilled Findings from AST-Guided Line-Slice Inspection:\n${truncateTextToTokens(
           findingsText,
           synthFindingBudget,
           '... [findings capped]'
         )}`
       : '',
     customInstruction?.trim() ? `Additional Workspace Rules:\n${customInstruction.trim()}` : '',
-    'Now synthesize all verified findings into a clear, actionable, well-structured final response in the same language as the user. Base every file/function reference strictly on the findings above.',
+    'Now synthesize all verified findings into a clear, actionable, well-structured final response in the same language as the user. Cite exact file paths and line ranges from the inspected slices.',
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -2396,7 +2717,7 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
   const synthRes = await runIsolatedSubTurn(params, {
     prompt: synthPrompt,
     systemPrompt:
-      'You are Pi. Synthesize the multi-step analysis findings into a clear, accurate, actionable final response for the user.',
+      'You are Pi. Synthesize the AST-guided line-slice analysis findings into a clear, accurate, actionable final response for the user.',
     tools: [],
     thinkingLevel: synthThinking,
     streamTextToClient: true,

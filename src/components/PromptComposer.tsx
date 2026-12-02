@@ -292,7 +292,7 @@ export function PromptComposer({
               onClick={() =>
                 onChangeExecutionMode(executionMode === 'decomposed' ? 'single' : 'decomposed')
               }
-              title="切换多步拆解执行（大文件自动分片并在独立微上下文中完成，适配 8K 小上下文）"
+              title="读取或引用代码文件时自动提取 AST 大纲；「自动 AST 拆解」还会在独立微上下文中按模型选定行段分步精读（适配 8K 上下文）"
               className={`inline-flex items-center gap-1.5 text-xs px-2 py-1 rounded-md border transition-colors whitespace-nowrap shrink-0 ${
                 executionMode === 'decomposed'
                   ? 'border-emerald-300 dark:border-emerald-800/80 bg-emerald-50/80 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300'
@@ -300,7 +300,7 @@ export function PromptComposer({
               }`}
             >
               <GitBranch className="w-3 h-3" />
-              <span>{executionMode === 'decomposed' ? '多步拆解' : '标准单轮'}</span>
+              <span>{executionMode === 'decomposed' ? '自动 AST 拆解' : '单轮 (含 AST)'}</span>
             </button>
           </div>
 

@@ -780,8 +780,8 @@ export function InspectorPanel({
             <div className="grid grid-cols-2 gap-1.5">
               {(
                 [
-                  { id: 'decomposed', label: '多步拆解 (推荐)' },
-                  { id: 'single', label: '标准单轮' },
+                  { id: 'decomposed', label: '自动 AST 拆解 (默认)' },
+                  { id: 'single', label: '单轮 (含 AST 大纲)' },
                 ] as Array<{ id: ExecutionMode; label: string }>
               ).map((opt) => {
                 const effectiveMode: ExecutionMode =
@@ -805,7 +805,7 @@ export function InspectorPanel({
               })}
             </div>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5 leading-relaxed">
-              「多步拆解」会将大文件拆分成小行分片、在独立微上下文中逐段分析并最后汇总，避免因单次 <code className="font-mono">read</code> 整个大文件导致 8K 上下文溢出。
+              读取或 <code className="font-mono">@</code> 引用代码文件时均会自动提取 AST 大纲（<code className="font-mono">[Lstart-Lend]</code>）并按行段按需读取；「自动 AST 拆解」还会结合本地 RAG 与独立微上下文分步精读，适配 8K 小上下文。
             </p>
           </div>
 
