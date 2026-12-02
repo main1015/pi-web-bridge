@@ -347,6 +347,7 @@ app.post('/api/engines/test', async (req, res) => {
     baseUrl,
     piCommand,
     piProvider,
+    enabledTools,
   } = req.body as {
     engine?: EngineMode;
     model?: string;
@@ -354,6 +355,7 @@ app.post('/api/engines/test', async (req, res) => {
     baseUrl?: string;
     piCommand?: string;
     piProvider?: string;
+    enabledTools?: ToolName[];
   };
 
   const result = await testEngineConnection({
@@ -363,6 +365,7 @@ app.post('/api/engines/test', async (req, res) => {
     baseUrl,
     piCommand,
     piProvider,
+    enabledTools,
   });
   res.status(result.ok ? 200 : 400).json(result);
 });

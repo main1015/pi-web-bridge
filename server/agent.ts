@@ -1003,6 +1003,86 @@ async function runOpenAICompatStream(params: AgentRunParams): Promise<void> {
   emit('done', { aborted: false });
 }
 
+interface PiRpcMessage {
+  role?: string;
+  stopReason?: string;
+  errorMessage?: string;
+  content?: Array<{ type?: string; text?: string; thinking?: string }>;
+}
+
+function buildPiPromptText(messages: ChatMessage[]): string {
+  const latestUserIdx = (() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role === 'user') return i;
+    }
+    return -1;
+  })();
+  if (latestUserIdx === -1) return '';
+
+  const latestPrompt = formatUserPromptWithFiles(messages[latestUserIdx]);
+  const priorTurns = messages
+    .slice(0, latestUserIdx)
+    .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.content.trim().length > 0);
+
+  if (priorTurns.length === 0) {
+    return latestPrompt;
+  }
+
+  const historyBlock = priorTurns
+    .slice(-10)
+    .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content.trim()}`)
+    .join('\n\n');
+
+  return `<conversation_history>\n${historyBlock}\n</conversation_history>\n\n${latestPrompt}`;
+}
+
+function extractPiMessageError(evt: Record<string, unknown>): string | undefined {
+  if (typeof evt.errorMessage === 'string' && evt.errorMessage.trim()) {
+    return evt.errorMessage.trim();
+  }
+  if (typeof evt.error === 'string' && evt.error.trim()) {
+    return evt.error.trim();
+  }
+  const msg = evt.message as PiRpcMessage | undefined;
+  if (msg) {
+    if (typeof msg.errorMessage === 'string' && msg.errorMessage.trim()) {
+      return msg.errorMessage.trim();
+    }
+    if (msg.stopReason === 'error') {
+      return 'Pi 模型调用失败 (stopReason: error)';
+    }
+  }
+  const ae = evt.assistantMessageEvent as Record<string, unknown> | undefined;
+  if (ae) {
+    if (typeof ae.errorMessage === 'string' && ae.errorMessage.trim()) {
+      return ae.errorMessage.trim();
+    }
+    const aeErr = ae.error as PiRpcMessage | { message?: string } | undefined;
+    if (aeErr && typeof aeErr === 'object') {
+      if ('errorMessage' in aeErr && typeof aeErr.errorMessage === 'string' && aeErr.errorMessage.trim()) {
+        return aeErr.errorMessage.trim();
+      }
+      if ('message' in aeErr && typeof aeErr.message === 'string' && aeErr.message.trim()) {
+        return aeErr.message.trim();
+      }
+    }
+  }
+  if (Array.isArray(evt.messages)) {
+    for (let i = evt.messages.length - 1; i >= 0; i--) {
+      const m = evt.messages[i] as PiRpcMessage | undefined;
+      if (m?.role === 'assistant') {
+        if (typeof m.errorMessage === 'string' && m.errorMessage.trim()) {
+          return m.errorMessage.trim();
+        }
+        if (m.stopReason === 'error') {
+          return 'Pi 模型调用失败 (stopReason: error)';
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
 async function runPiRpcStream(params: AgentRunParams): Promise<void> {
   const {
     messages,
@@ -1016,13 +1096,12 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
     emit,
   } = params;
 
-  const latestUser = [...messages].reverse().find((m) => m.role === 'user');
-  if (!latestUser) {
+  const promptText = buildPiPromptText(messages);
+  if (!promptText) {
     emit('done', { aborted: false });
     return;
   }
 
-  const promptText = formatUserPromptWithFiles(latestUser);
   const cliArgs = ['--mode', 'rpc'];
   if (piProvider && model) {
     cliArgs.push('--model', `${piProvider}/${model}`);
@@ -1052,6 +1131,11 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
     let stderrBuf = '';
     let settled = false;
     let streamedTextForTurn = false;
+    let streamedThoughtForTurn = false;
+    let hasAssistantText = false;
+    let hasToolCalls = false;
+    let emittedError = false;
+    let lastErrorMessage: string | undefined;
     const toolTimers = new Map<string, number>();
     let rpcEvents: string[] = [];
     let resolvedModel: string | undefined;
@@ -1066,6 +1150,17 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
         cwd: WORKSPACE_ROOT,
         rpcEvents,
       } satisfies EngineTrace);
+    };
+
+    const reportError = (msg: string) => {
+      const clean = msg.trim();
+      if (!clean) return;
+      lastErrorMessage = clean;
+      if (!emittedError) {
+        emittedError = true;
+        console.error(`[pi-rpc] error pid=${child.pid}: ${clean}`);
+        emit('error', { message: clean });
+      }
     };
 
     if (child.pid) {
@@ -1118,7 +1213,11 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
     });
 
     child.stderr.on('data', (chunk: Buffer) => {
-      stderrBuf += chunk.toString('utf8');
+      const text = chunk.toString('utf8');
+      stderrBuf += text;
+      if (text.trim()) {
+        console.error(`[pi-rpc stderr pid=${child.pid}] ${text.trim()}`);
+      }
     });
 
     child.stdout.on('data', (chunk: Buffer) => {
@@ -1142,19 +1241,26 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
         if (maybeModel) {
           resolvedModel = maybeModel;
         }
+        const maybeError = extractPiMessageError(evt);
+        if (maybeError) {
+          lastErrorMessage = maybeError;
+        }
 
         if (type === 'response') {
           const cmd = typeof evt.command === 'string' ? evt.command : 'rpc';
           rpcEvents = appendRpcEvent(rpcEvents, `response(${cmd})`);
+          emitTrace();
           if (evt.success === false) {
-            emitTrace();
-            emit('error', { message: String(evt.error || 'pi RPC command failed') });
-          } else {
-            emitTrace();
+            reportError(String(evt.error || 'pi RPC command failed'));
           }
         } else if (type === 'message_start') {
-          streamedTextForTurn = false;
-          rpcEvents = appendRpcEvent(rpcEvents, 'message_start');
+          const msg = evt.message as PiRpcMessage | undefined;
+          const role = msg?.role;
+          if (role === 'assistant') {
+            streamedTextForTurn = false;
+            streamedThoughtForTurn = false;
+          }
+          rpcEvents = appendRpcEvent(rpcEvents, role ? `message_start(${role})` : 'message_start');
           emitTrace();
         } else if (type === 'message_update') {
           rpcEvents = appendRpcEvent(rpcEvents, 'message_update');
@@ -1162,29 +1268,60 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
           const aeType = String(ae.type ?? '');
           if (aeType === 'text_delta' && typeof ae.delta === 'string') {
             streamedTextForTurn = true;
+            hasAssistantText = true;
             emit('text_delta', { text: ae.delta });
           } else if (aeType === 'thinking_delta' && typeof ae.delta === 'string') {
+            streamedThoughtForTurn = true;
             emit('thought_delta', { text: ae.delta });
+          } else if (aeType === 'error' && maybeError) {
+            reportError(maybeError);
           } else if (typeof evt.delta === 'string') {
             streamedTextForTurn = true;
+            hasAssistantText = true;
             emit('text_delta', { text: evt.delta });
           }
         } else if (type === 'message_end') {
-          rpcEvents = appendRpcEvent(rpcEvents, 'message_end');
+          const msg = evt.message as PiRpcMessage | undefined;
+          const role = msg?.role;
+          const stopTag = msg?.stopReason ? `:${msg.stopReason}` : '';
+          rpcEvents = appendRpcEvent(
+            rpcEvents,
+            role ? `message_end(${role}${stopTag})` : 'message_end'
+          );
           emitTrace();
-          if (!streamedTextForTurn) {
-            const msg = evt.message as { role?: string; content?: Array<{ type?: string; text?: string }> } | undefined;
-            if (msg?.role === 'assistant' && Array.isArray(msg.content)) {
-              const fullText = msg.content
-                .filter((c) => c.type === 'text' && typeof c.text === 'string')
-                .map((c) => c.text)
-                .join('');
-              if (fullText) {
-                emit('text_delta', { text: fullText });
+
+          if (msg?.role === 'assistant') {
+            if (Array.isArray(msg.content)) {
+              if (!streamedThoughtForTurn) {
+                const fullThinking = msg.content
+                  .filter((c) => c.type === 'thinking' && typeof c.thinking === 'string')
+                  .map((c) => c.thinking)
+                  .join('');
+                if (fullThinking) {
+                  emit('thought_delta', { text: fullThinking });
+                }
               }
+              if (!streamedTextForTurn) {
+                const fullText = msg.content
+                  .filter((c) => c.type === 'text' && typeof c.text === 'string')
+                  .map((c) => c.text)
+                  .join('');
+                if (fullText) {
+                  hasAssistantText = true;
+                  emit('text_delta', { text: fullText });
+                }
+              }
+            }
+
+            if (msg.stopReason === 'error' || (typeof msg.errorMessage === 'string' && msg.errorMessage.trim())) {
+              reportError(
+                msg.errorMessage?.trim() ||
+                  'Pi 模型返回错误 (stopReason=error)，请检查模型或工具支持情况。'
+              );
             }
           }
         } else if (type === 'tool_execution_start') {
+          hasToolCalls = true;
           const id = String(evt.toolCallId || `pi_${Date.now()}`);
           const name = String(evt.toolName || evt.tool || 'bash') as ToolName;
           toolTimers.set(id, Date.now());
@@ -1226,8 +1363,17 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
           rpcEvents = appendRpcEvent(rpcEvents, type);
           emitTrace();
           if (type === 'agent_settled' || evt.willRetry !== true) {
+            if (!emittedError && !hasAssistantText && !hasToolCalls && !signal.aborted) {
+              const fallbackErr =
+                lastErrorMessage ||
+                stderrBuf.trim() ||
+                (enabledTools.length > 0
+                  ? 'Pi CLI 已结束但模型未返回任何内容（也未产生流式 token）。很可能是当前本地模型或 Provider 网关不支持 Function Calling（--tools）参数导致请求被直接拒绝。请尝试在右侧「工具权限」切换为「纯对话」再试，或检查服务端与模型网关日志。'
+                  : 'Pi CLI 已结束但未返回任何文本输出，请检查服务端终端或本地模型日志。');
+              reportError(fallbackErr);
+            }
             console.log(
-              `[pi-rpc] done pid=${child.pid} model=${resolvedModel ?? (model || 'default')} events=${rpcEvents.join(' -> ')}`
+              `[pi-rpc] done pid=${child.pid} model=${resolvedModel ?? (model || 'default')} text=${hasAssistantText} tools=${hasToolCalls} events=${rpcEvents.join(' -> ')}`
             );
             emit('done', { aborted: signal.aborted });
             try {
@@ -1245,8 +1391,14 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
     child.on('close', (code) => {
       if (!settled) {
         emitTrace();
-        if (code && code !== 0 && stderrBuf.trim()) {
-          emit('error', { message: stderrBuf.trim() });
+        if (!emittedError && !hasAssistantText && !hasToolCalls && !signal.aborted) {
+          if (lastErrorMessage) {
+            reportError(lastErrorMessage);
+          } else if (stderrBuf.trim()) {
+            reportError(stderrBuf.trim());
+          } else if (code && code !== 0) {
+            reportError(`Pi CLI 异常退出 (exit code ${code})`);
+          }
         }
         emit('done', { aborted: signal.aborted });
         finish();
@@ -1284,6 +1436,7 @@ export interface EngineTestParams {
   baseUrl?: string;
   piCommand?: string;
   piProvider?: string;
+  enabledTools?: ToolName[];
 }
 
 export async function testEngineConnection(params: EngineTestParams): Promise<EngineTestResult> {
@@ -1295,6 +1448,7 @@ export async function testEngineConnection(params: EngineTestParams): Promise<En
     baseUrl = 'http://localhost:11434/v1',
     piCommand = 'pi',
     piProvider,
+    enabledTools = [],
   } = params;
 
   try {
@@ -1377,7 +1531,13 @@ export async function testEngineConnection(params: EngineTestParams): Promise<En
 
     // pi-rpc test
     const piPath = await resolveExecutablePath(piCommand);
-    const cliArgs = ['--mode', 'rpc', '--no-tools', '--thinking', thinkingLevel.toLowerCase()];
+    const cliArgs = ['--mode', 'rpc'];
+    if (enabledTools.length > 0) {
+      cliArgs.push('--tools', enabledTools.join(','));
+    } else {
+      cliArgs.push('--no-tools');
+    }
+    cliArgs.push('--thinking', thinkingLevel.toLowerCase());
     if (piProvider && model) {
       cliArgs.push('--model', `${piProvider}/${model}`);
     } else if (model) {
@@ -1386,11 +1546,13 @@ export async function testEngineConnection(params: EngineTestParams): Promise<En
     const fullCommand = formatPiCommand(piCommand, cliArgs);
 
     const piResult = await new Promise<{
-      reply: string;
+      ok: boolean;
+      reply?: string;
+      error?: string;
       pid?: number;
       resolvedModel?: string;
       rpcEvents: string[];
-    }>((resolve, reject) => {
+    }>((resolve) => {
       const child = spawn(piCommand, cliArgs, {
         cwd: WORKSPACE_ROOT,
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -1406,12 +1568,19 @@ export async function testEngineConnection(params: EngineTestParams): Promise<En
       let settled = false;
       let rpcEvents: string[] = [];
       let resolvedModel: string | undefined;
+      let lastErrorMessage: string | undefined;
 
       const timer = setTimeout(() => {
         if (!settled) {
           settled = true;
           child.kill('SIGKILL');
-          reject(new Error('Pi RPC 测试超时 (15s)'));
+          resolve({
+            ok: false,
+            error: 'Pi RPC 测试超时 (15s)',
+            pid: child.pid,
+            resolvedModel,
+            rpcEvents,
+          });
         }
       }, 15000);
 
@@ -1425,27 +1594,60 @@ export async function testEngineConnection(params: EngineTestParams): Promise<En
         } catch {
           // ignore
         }
+        const trimmed = text.trim();
+        if (!trimmed || lastErrorMessage) {
+          resolve({
+            ok: false,
+            error:
+              lastErrorMessage ||
+              stderrBuf.trim() ||
+              (enabledTools.length > 0
+                ? 'Pi CLI 未返回任何输出（当前携带 --tools 参数，请检查该模型/网关是否支持 Function Calling，或取消勾选工具后测试）。'
+                : 'Pi CLI 未返回任何输出。'),
+            pid: child.pid,
+            resolvedModel,
+            rpcEvents,
+          });
+          return;
+        }
         resolve({
-          reply: text || 'OK',
+          ok: true,
+          reply: trimmed,
           pid: child.pid,
           resolvedModel,
           rpcEvents,
         });
       };
 
-      const doneErr = (err: Error) => {
+      const doneErr = (errMsg: string) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        reject(err);
+        try {
+          child.stdin.end();
+          child.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
+        resolve({
+          ok: false,
+          error: errMsg,
+          pid: child.pid,
+          resolvedModel,
+          rpcEvents,
+        });
       };
 
       child.on('error', (err) => {
-        doneErr(new Error(`无法启动 "${piCommand}"：${err.message}`));
+        doneErr(`无法启动 "${piCommand}"：${err.message}`);
       });
 
       child.stderr.on('data', (chunk: Buffer) => {
-        stderrBuf += chunk.toString('utf8');
+        const t = chunk.toString('utf8');
+        stderrBuf += t;
+        if (t.trim()) {
+          console.error(`[pi-rpc:test stderr pid=${child.pid}] ${t.trim()}`);
+        }
       });
 
       child.stdout.on('data', (chunk: Buffer) => {
@@ -1467,16 +1669,24 @@ export async function testEngineConnection(params: EngineTestParams): Promise<En
           if (maybeModel) {
             resolvedModel = maybeModel;
           }
+          const maybeError = extractPiMessageError(evt);
+          if (maybeError) {
+            lastErrorMessage = maybeError;
+          }
 
           if (type === 'response') {
             const cmd = typeof evt.command === 'string' ? evt.command : 'rpc';
             rpcEvents = appendRpcEvent(rpcEvents, `response(${cmd})`);
             if (evt.success === false) {
-              doneErr(new Error(String(evt.error || 'Pi RPC 返回失败')));
+              doneErr(String(evt.error || 'Pi RPC 返回失败'));
               return;
             }
           } else if (type === 'message_start') {
-            rpcEvents = appendRpcEvent(rpcEvents, 'message_start');
+            const msg = evt.message as PiRpcMessage | undefined;
+            rpcEvents = appendRpcEvent(
+              rpcEvents,
+              msg?.role ? `message_start(${msg.role})` : 'message_start'
+            );
           } else if (type === 'message_update') {
             rpcEvents = appendRpcEvent(rpcEvents, 'message_update');
             const ae = (evt.assistantMessageEvent as Record<string, unknown>) || evt;
@@ -1484,19 +1694,21 @@ export async function testEngineConnection(params: EngineTestParams): Promise<En
               collected += ae.delta;
             }
           } else if (type === 'message_end') {
-            rpcEvents = appendRpcEvent(rpcEvents, 'message_end');
-            if (!collected) {
-              const msg = evt.message as { role?: string; content?: Array<{ type?: string; text?: string }> } | undefined;
-              if (msg?.role === 'assistant' && Array.isArray(msg.content)) {
-                collected = msg.content
-                  .filter((c) => c.type === 'text' && typeof c.text === 'string')
-                  .map((c) => c.text)
-                  .join('');
-              }
+            const msg = evt.message as PiRpcMessage | undefined;
+            const stopTag = msg?.stopReason ? `:${msg.stopReason}` : '';
+            rpcEvents = appendRpcEvent(
+              rpcEvents,
+              msg?.role ? `message_end(${msg.role}${stopTag})` : 'message_end'
+            );
+            if (!collected && msg?.role === 'assistant' && Array.isArray(msg.content)) {
+              collected = msg.content
+                .filter((c) => c.type === 'text' && typeof c.text === 'string')
+                .map((c) => c.text)
+                .join('');
             }
           } else if (type === 'agent_settled' || (type === 'agent_end' && evt.willRetry !== true)) {
             rpcEvents = appendRpcEvent(rpcEvents, type);
-            doneOk(collected.trim());
+            doneOk(collected);
             return;
           }
         }
@@ -1504,10 +1716,12 @@ export async function testEngineConnection(params: EngineTestParams): Promise<En
 
       child.on('close', (code) => {
         if (!settled) {
-          if (code && code !== 0) {
-            doneErr(new Error(stderrBuf.trim() || `Pi 进程退出码: ${code}`));
+          if (lastErrorMessage) {
+            doneErr(lastErrorMessage);
+          } else if (code && code !== 0) {
+            doneErr(stderrBuf.trim() || `Pi 进程退出码: ${code}`);
           } else {
-            doneOk(collected.trim());
+            doneOk(collected);
           }
         }
       });
@@ -1522,15 +1736,16 @@ export async function testEngineConnection(params: EngineTestParams): Promise<En
     });
 
     console.log(
-      `[pi-rpc:test] ok pid=${piResult.pid} model=${piResult.resolvedModel ?? model} events=${piResult.rpcEvents.join(' -> ')}`
+      `[pi-rpc:test] ok=${piResult.ok} pid=${piResult.pid} model=${piResult.resolvedModel ?? model} events=${piResult.rpcEvents.join(' -> ')}`
     );
 
     return {
-      ok: true,
+      ok: piResult.ok,
       engine,
       model,
       latencyMs: Date.now() - start,
       reply: piResult.reply,
+      error: piResult.error,
       trace: {
         engine: 'pi-rpc',
         command: fullCommand,

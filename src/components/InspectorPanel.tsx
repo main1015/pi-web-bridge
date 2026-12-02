@@ -121,6 +121,7 @@ export function InspectorPanel({
   const [savedNotice, setSavedNotice] = useState(false);
   const [checkingEngine, setCheckingEngine] = useState(false);
   const [testingModel, setTestingModel] = useState(false);
+  const [includeToolsInTest, setIncludeToolsInTest] = useState(true);
   const [testResult, setTestResult] = useState<EngineTestResult | null>(null);
 
   const [shellInput, setShellInput] = useState('');
@@ -214,6 +215,8 @@ export function InspectorPanel({
           baseUrl: modelSettings.baseUrl,
           piCommand: modelSettings.piCommand,
           piProvider: modelSettings.piProvider,
+          enabledTools:
+            modelSettings.engine === 'pi-rpc' && includeToolsInTest ? enabledTools : [],
         }),
       });
       const data = (await res.json()) as EngineTestResult;
@@ -756,6 +759,24 @@ export function InspectorPanel({
 
           {/* Connection Test Action & Output */}
           <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-3">
+            {modelSettings.engine === 'pi-rpc' && (
+              <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={includeToolsInTest}
+                  onChange={(e) => setIncludeToolsInTest(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-slate-300 dark:border-slate-700 accent-slate-900 dark:accent-slate-100"
+                />
+                <span>
+                  测试时携带当前工具权限（
+                  {includeToolsInTest && enabledTools.length > 0
+                    ? `--tools · ${enabledTools.length} 项`
+                    : '--no-tools'}
+                  ）
+                </span>
+              </label>
+            )}
+
             <button
               type="button"
               disabled={testingModel || !modelSettings.model.trim()}
@@ -801,8 +822,19 @@ export function InspectorPanel({
                     返回：{testResult.reply}
                   </div>
                 )}
+                {testResult.error && (
+                  <div className="font-mono text-[11px] whitespace-pre-wrap break-words opacity-95">
+                    {testResult.error}
+                  </div>
+                )}
                 {testResult.trace && (
-                  <div className="pt-1.5 mt-1.5 border-t border-emerald-200/70 dark:border-emerald-900/50 space-y-1 font-mono text-[11px] opacity-90">
+                  <div
+                    className={`pt-1.5 mt-1.5 border-t space-y-1 font-mono text-[11px] opacity-90 ${
+                      testResult.ok
+                        ? 'border-emerald-200/70 dark:border-emerald-900/50'
+                        : 'border-red-200/70 dark:border-red-900/50'
+                    }`}
+                  >
                     {testResult.trace.engine === 'pi-rpc' && (
                       <>
                         <div className="flex flex-wrap gap-x-3 gap-y-0.5 tabular-nums">
@@ -838,11 +870,6 @@ export function InspectorPanel({
                         直连 Gemini API · 模型 {testResult.trace.resolvedModel}
                       </div>
                     )}
-                  </div>
-                )}
-                {testResult.error && (
-                  <div className="font-mono text-[11px] whitespace-pre-wrap break-words opacity-95">
-                    {testResult.error}
                   </div>
                 )}
               </div>
