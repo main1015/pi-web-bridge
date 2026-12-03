@@ -28,6 +28,14 @@ import {
   subscribeShellRun,
 } from './server/shellRunner.ts';
 import { listCheckpoints, rollbackCheckpoint } from './server/checkpoints.ts';
+import { rebuildWorkspaceKnowledgeIndex } from './server/codeIndex.ts';
+import {
+  clearKnowledgeStore,
+  getStorageStatusSnapshot,
+  invalidateCachedFiles,
+  resetWorkspaceStorageConfig,
+  updateStorageConfig,
+} from './server/knowledgeStore.ts';
 import {
   abortPiSession,
   destroyPiSession,
@@ -41,6 +49,7 @@ import type {
   ExecutionMode,
   ModelOption,
   SessionRecord,
+  StorageConfig,
   ThinkingOption,
   ToolName,
   WorkspaceTemplate,
@@ -229,6 +238,7 @@ app.put('/api/workspace/file', (req, res) => {
       return;
     }
     const info = writeWorkspaceFile(filePath, content);
+    invalidateCachedFiles([filePath]);
     res.json({ ok: true, path: filePath, ...info });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to write file' });
@@ -252,6 +262,7 @@ app.post('/api/workspace/file', (req, res) => {
       res.json({ ok: true, path: filePath });
     } else {
       const info = writeWorkspaceFile(filePath, content ?? '');
+      invalidateCachedFiles([filePath]);
       res.json({ ok: true, path: filePath, ...info });
     }
   } catch (err) {
@@ -272,6 +283,7 @@ app.delete('/api/workspace/file', (req, res) => {
       return;
     }
     fs.rmSync(fullPath, { recursive: true, force: true });
+    invalidateCachedFiles([filePath]);
     res.json({ ok: true });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to delete entry' });
@@ -461,11 +473,79 @@ app.post('/api/checkpoints/rollback', (req, res) => {
       return;
     }
     const result = rollbackCheckpoint(checkpointId, targetPath);
+    if (targetPath) {
+      invalidateCachedFiles([targetPath]);
+    } else if (result.checkpoint?.changedFiles) {
+      invalidateCachedFiles(result.checkpoint.changedFiles.map((f) => f.path));
+    }
     const tree = buildWorkspaceTree();
     const files = flattenWorkspaceFiles(tree);
     res.json({ ...result, tree, files });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : '回滚失败' });
+  }
+});
+
+// --- Configurable Knowledge Storage APIs ---
+app.get('/api/storage/status', (_req, res) => {
+  try {
+    res.json({ status: getStorageStatusSnapshot(WORKSPACE_ROOT) });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : '读取存储状态失败' });
+  }
+});
+
+app.put('/api/storage/config', (req, res) => {
+  try {
+    const { config, applyAsDefault, migrateExisting } = req.body as {
+      config?: Partial<StorageConfig>;
+      applyAsDefault?: boolean;
+      migrateExisting?: boolean;
+    };
+    if (!config || typeof config !== 'object') {
+      res.status(400).json({ error: '无效的存储配置参数' });
+      return;
+    }
+    const status = updateStorageConfig({
+      config,
+      applyAsDefault: Boolean(applyAsDefault),
+      migrateExisting: Boolean(migrateExisting),
+    });
+    res.json({ ok: true, status });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : '保存存储配置失败' });
+  }
+});
+
+app.post('/api/storage/config/reset', (_req, res) => {
+  try {
+    const status = resetWorkspaceStorageConfig();
+    res.json({ ok: true, status });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : '恢复默认配置失败' });
+  }
+});
+
+app.post('/api/storage/rebuild', async (req, res) => {
+  try {
+    const { path: targetPath } = (req.body ?? {}) as { path?: string };
+    const status = await rebuildWorkspaceKnowledgeIndex(targetPath);
+    res.json({ ok: true, status });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : '重建索引失败' });
+  }
+});
+
+app.post('/api/storage/clear', (req, res) => {
+  try {
+    const { mode = 'all', path: targetPath } = (req.body ?? {}) as {
+      mode?: 'all' | 'expired' | 'file';
+      path?: string;
+    };
+    const status = clearKnowledgeStore(mode, targetPath);
+    res.json({ ok: true, status });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : '清理缓存失败' });
   }
 });
 
@@ -499,6 +579,7 @@ app.post('/api/agent/stream', async (req, res) => {
     sessionId,
     engine = 'gemini',
     executionMode,
+    bypassCache,
     messages,
     model = 'gemini-4-hydrogen',
     thinkingLevel = 'HIGH',
@@ -515,6 +596,7 @@ app.post('/api/agent/stream', async (req, res) => {
     sessionId?: string;
     engine?: EngineMode;
     executionMode?: ExecutionMode;
+    bypassCache?: boolean;
     messages?: ChatMessage[];
     model?: ModelOption;
     thinkingLevel?: ThinkingOption;
@@ -560,6 +642,7 @@ app.post('/api/agent/stream', async (req, res) => {
       sessionId,
       engine,
       executionMode,
+      bypassCache: Boolean(bypassCache),
       messages,
       model,
       thinkingLevel,

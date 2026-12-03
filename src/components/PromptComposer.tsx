@@ -4,8 +4,10 @@ import {
   AtSign,
   CornerDownLeft,
   Cpu,
+  Database,
   FileCode2,
   GitBranch,
+  RefreshCw,
   Shield,
   Slash,
   Square,
@@ -47,6 +49,8 @@ interface PromptComposerProps {
   onChangeThinkingLevel: (level: ThinkingOption) => void;
   executionMode: ExecutionMode;
   onChangeExecutionMode: (mode: ExecutionMode) => void;
+  bypassCache: boolean;
+  onToggleBypassCache: () => void;
   enabledTools: ToolName[];
   onOpenModelTab: () => void;
   onOpenToolsTab: () => void;
@@ -70,6 +74,8 @@ export function PromptComposer({
   onChangeThinkingLevel,
   executionMode,
   onChangeExecutionMode,
+  bypassCache,
+  onToggleBypassCache,
   enabledTools,
   onOpenModelTab,
   onOpenToolsTab,
@@ -301,6 +307,24 @@ export function PromptComposer({
             >
               <GitBranch className="w-3 h-3" />
               <span>{executionMode === 'decomposed' ? '自动 AST 拆解' : '单轮 (含 AST)'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onToggleBypassCache}
+              title={
+                bypassCache
+                  ? '当前：强制绕过本地存储缓存，重新读取并分析磁盘源码'
+                  : '当前：优先命中本地代码知识库（AST 大纲与片段摘要）'
+              }
+              className={`inline-flex items-center gap-1.5 text-xs px-2 py-1 rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                bypassCache
+                  ? 'border-amber-300 dark:border-amber-800/80 bg-amber-50/80 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300'
+                  : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              {bypassCache ? <RefreshCw className="w-3 h-3" /> : <Database className="w-3 h-3" />}
+              <span>{bypassCache ? '强制重读' : '缓存优先'}</span>
             </button>
           </div>
 

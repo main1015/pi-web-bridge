@@ -42,6 +42,17 @@ import {
   type FileOutline,
   type RagFileMatch,
 } from './codeIndex.ts';
+import {
+  buildFreshWorkspaceDirectorySnapshot,
+  checkPathsExistenceInWorkspace,
+  getCachedFileKnowledge,
+  getCachedSliceSummary,
+  getRecentTurnArtifacts,
+  invalidateCachedFiles,
+  listValidCachedSlicesForFile,
+  recordTurnArtifact,
+  upsertCachedSliceSummary,
+} from './knowledgeStore.ts';
 import { abortPiSession, acquirePooledPiProcess } from './piPool.ts';
 import { createCheckpoint, finalizeCheckpoint } from './checkpoints.ts';
 
@@ -482,6 +493,7 @@ async function executeTool(
         const filePath = String(args.path ?? '');
         const content = String(args.content ?? '');
         const res = writeWorkspaceFile(filePath, content);
+        invalidateCachedFiles([filePath]);
         return {
           output: `Wrote ${filePath} (${res.lines} lines, ${res.bytes} bytes).`,
           status: 'done',
@@ -493,6 +505,7 @@ async function executeTool(
         const oldText = String(args.oldText ?? '');
         const newText = String(args.newText ?? '');
         const res = editWorkspaceFile(filePath, oldText, newText);
+        invalidateCachedFiles([filePath]);
         const diffSummary = res.diff
           .map((d) => {
             if (d.type === 'add') return `+ ${d.content}`;
@@ -780,6 +793,7 @@ export interface AgentRunParams {
   usePool?: boolean;
   engine?: EngineMode;
   executionMode?: ExecutionMode;
+  bypassCache?: boolean;
   messages: ChatMessage[];
   model: string;
   thinkingLevel: ThinkingOption;
@@ -2414,8 +2428,59 @@ async function runServerExecutedOperations(
   return executed;
 }
 
+function extractQueryPathCandidates(text: string): string[] {
+  const found = new Set<string>();
+  const pathRegex =
+    /(?:`([^`\n]+)`|((?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]*\/?))/g;
+  let m: RegExpExecArray | null;
+  while ((m = pathRegex.exec(text)) !== null) {
+    const raw = (m[1] || m[2] || '').trim();
+    if (!raw || raw.startsWith('http://') || raw.startsWith('https://')) continue;
+    if (raw.includes(' ') && !raw.includes('/')) continue;
+    if (raw.length > 1 && raw.length < 140) {
+      found.add(raw);
+    }
+    if (found.size >= 6) break;
+  }
+  return Array.from(found);
+}
+
+function extractSuggestedPathsFromText(text: string): string[] {
+  const found = new Set<string>();
+  const re =
+    /(?:`([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+\/?)`|\b([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+\/?))/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const candidate = (m[1] || m[2] || '').trim();
+    if (!candidate || candidate.startsWith('http') || candidate.startsWith('api/')) continue;
+    if (candidate.length >= 4 && candidate.length <= 120) {
+      found.add(candidate);
+    }
+    if (found.size >= 12) break;
+  }
+  return Array.from(found);
+}
+
+function isDirectoryOrArtifactLookupQuery(text: string, wantsExecution: boolean): boolean {
+  const hasExplicitImperativeMutation =
+    /(?:帮我|请|立刻|现在|直接)(?:创建|生成|写入|新建|建立|修改|补全|实现)/i.test(text);
+  if (wantsExecution && hasExplicitImperativeMutation) return false;
+
+  return /(?:目录在哪里|目录在哪|路径在哪|在哪里|在哪儿|没看见|没有看见|没看到|没有看到|找不到|不存在|为什么没有|没生成|没有生成|没有创建|有哪些文件|哪些目录|工作区里有什么|where\s+is|don'?t\s+see|not\s+found)/i.test(
+    text
+  );
+}
+
 async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
-  const { messages, enabledTools, contextBudget = 0, customInstruction, signal, emit } = params;
+  const {
+    messages,
+    enabledTools,
+    contextBudget = 0,
+    customInstruction,
+    bypassCache = false,
+    signal,
+    emit,
+  } = params;
 
   let latestUserIdx = -1;
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -2432,10 +2497,24 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
   const latestUserMsg = messages[latestUserIdx];
   const rawLatestText = latestUserMsg.content.trim();
   let userGoal = rawLatestText;
-  const targetFiles = [...(latestUserMsg.attachedFiles ?? [])];
+  const explicitAttachedFiles = [...(latestUserMsg.attachedFiles ?? [])];
+  const latestMentionedFiles = extractMentionedWorkspaceFiles(rawLatestText);
+  const targetFiles = [...explicitAttachedFiles];
+  for (const mf of latestMentionedFiles) {
+    if (!targetFiles.includes(mf)) targetFiles.push(mf);
+  }
 
-  // Gather recently attached files even if the follow-up message is > 36 chars
-  if (targetFiles.length === 0) {
+  const { wantsExecution, wantsFileCreation } = detectExecutionIntent(rawLatestText);
+  const dirCheckIntent = isDirectoryOrArtifactLookupQuery(rawLatestText, wantsExecution);
+  const referencesPriorCode =
+    wantsExecution ||
+    /(?:这个文件|那个文件|上述代码|该脚本|继续改|照此|按方案|根据方案|基于刚才)/i.test(
+      rawLatestText
+    );
+
+  // Inherit prior turn's attached files ONLY when the latest prompt actually refers to prior code or asks for execution,
+  // avoiding blind full-code re-reading on unrelated questions like directory checks.
+  if (targetFiles.length === 0 && !dirCheckIntent && referencesPriorCode) {
     for (let i = latestUserIdx - 1; i >= 0; i--) {
       if (messages[i].role !== 'user') continue;
       const prevAttached = messages[i].attachedFiles;
@@ -2449,8 +2528,8 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
   }
 
   const isFollowUpTurn =
-    rawLatestText.length <= 60 ||
-    /(?:上面|刚才|按方案|按此|照此|根据方案|这个文件|它|继续|下一步|落实|落地|生成代码)/i.test(
+    rawLatestText.length <= 72 ||
+    /(?:上面|刚才|按方案|按此|照此|根据方案|这个文件|它|继续|下一步|落实|落地|生成代码|为什么|怎么|解释)/i.test(
       rawLatestText
     );
 
@@ -2462,7 +2541,7 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
         const cleanedAssistant = messages[i].content
           .replace(/```[\s\S]*?```/g, '[code block omitted]')
           .trim();
-        priorPlanDigest = truncateTextToTokens(cleanedAssistant, 190, '...');
+        priorPlanDigest = truncateTextToTokens(cleanedAssistant, 210, '...');
       }
       if (messages[i].role !== 'user') continue;
       const prevContent = messages[i].content.trim();
@@ -2471,19 +2550,22 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
       }
       if (substantiveGoal && priorPlanDigest) break;
     }
-    if (substantiveGoal) {
+    if (substantiveGoal && !dirCheckIntent) {
       userGoal = `${substantiveGoal}\n（当前最新指令：${rawLatestText}）`;
     }
   }
 
-  for (const mentioned of extractMentionedWorkspaceFiles(userGoal)) {
-    if (!targetFiles.includes(mentioned)) {
-      targetFiles.push(mentioned);
+  if (!dirCheckIntent && targetFiles.length === 0) {
+    for (const mentioned of extractMentionedWorkspaceFiles(userGoal)) {
+      if (!targetFiles.includes(mentioned)) {
+        targetFiles.push(mentioned);
+      }
     }
   }
 
   // Fast-path trivial non-workspace chat directly
   const isWorkspaceTask =
+    dirCheckIntent ||
     targetFiles.length > 0 ||
     userGoal.length > 48 ||
     /(?:代码|文件|目录|项目|仓库|修改|重构|分析|审查|测试|报错|接口|服务|脚本|生成|创建|写入|怎么改|方案|bug|fix|test|web|api|refactor|review|generate|create|write)/i.test(
@@ -2507,6 +2589,11 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
   let totalOutTok = 0;
   const collectedPids: number[] = [];
   let lastTrace: EngineTrace | undefined;
+  let cacheHitFilesCount = 0;
+  let cacheHitSlicesCount = 0;
+  let freshlyReadSlicesCount = 0;
+  let skippedSubCallsCount = 0;
+  let routeKind: EngineTrace['routeKind'] = 'full';
 
   const trackSubResult = (res: SubTurnResult) => {
     subRunsCount++;
@@ -2527,15 +2614,228 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
       cwd: WORKSPACE_ROOT,
       rpcEvents: lastTrace?.rpcEvents,
       subRunsCount,
+      cacheHitFiles: cacheHitFilesCount,
+      cacheHitSlices: cacheHitSlicesCount,
+      freshlyReadSlices: freshlyReadSlicesCount,
+      skippedSubCalls: skippedSubCallsCount,
+      routeKind,
+      bypassedCache: bypassCache,
     } satisfies EngineTrace);
   };
+
+  // --- Tier 1 Fast-Path: Directory / Workspace Existence & Artifact Ledger Lookup (0 code slice LLM calls) ---
+  if (dirCheckIntent) {
+    routeKind = 'dir-check';
+    skippedSubCallsCount = 4;
+    const dirSteps: DecomposedStep[] = [
+      {
+        id: 'dir_check_snapshot',
+        index: 1,
+        total: 2,
+        title: '核验工作区实时目录与会话产物账本',
+        kind: 'plan',
+        status: 'running',
+      },
+      {
+        id: 'dir_check_answer',
+        index: 2,
+        total: 2,
+        title: '直出目录定位与原因说明',
+        kind: 'synthesize',
+        status: 'pending',
+      },
+    ];
+    emit('plan_update', { steps: dirSteps.map((s) => ({ ...s })) });
+
+    const snapStart = Date.now();
+    const snapshot = buildFreshWorkspaceDirectorySnapshot(160);
+    const candidatePaths = extractQueryPathCandidates(rawLatestText);
+    const existenceChecks = checkPathsExistenceInWorkspace(candidatePaths, snapshot);
+    const ledgerRecords = getRecentTurnArtifacts(params.sessionId, 5);
+
+    const dirsOnly = snapshot.filter((e) => e.type === 'dir').slice(0, 45).map((e) => e.path);
+    const filesSample = snapshot.filter((e) => e.type === 'file').slice(0, 50).map((e) => e.path);
+
+    const checkSummary =
+      existenceChecks.length > 0
+        ? existenceChecks
+            .map((c) =>
+              c.exists
+                ? `${c.queryPath} 存在于磁盘 (${c.type})`
+                : `${c.queryPath} 在磁盘上不存在${c.nearestExistingParent ? `（最近父目录：${c.nearestExistingParent}）` : ''}`
+            )
+            .join('；')
+        : `已扫描 ${dirsOnly.length} 个目录与 ${filesSample.length} 个文件`;
+
+    dirSteps[0].status = 'done';
+    dirSteps[0].durationMs = Date.now() - snapStart;
+    dirSteps[0].estimatedTokens = 0;
+    dirSteps[0].summary = `${checkSummary}（跳过源码精读 · 0 LLM Token）`;
+    dirSteps[1].status = 'running';
+    emit('plan_update', { steps: dirSteps.map((s) => ({ ...s })) });
+
+    const ledgerText =
+      ledgerRecords.length > 0
+        ? ledgerRecords
+            .map((r, idx) => {
+              const written = r.writtenPaths.length > 0 ? r.writtenPaths.join(', ') : '无文件写入磁盘';
+              const suggested = r.suggestedPaths.length > 0 ? r.suggestedPaths.join(', ') : '无';
+              return `Turn ${idx + 1}: "${truncateTextToTokens(r.userPrompt, 50, '...')}" | 实际写盘: [${written}] | 仅文本提及/建议路径: [${suggested}]`;
+            })
+            .join('\n')
+        : '(尚无本工作区历史产物账本记录)';
+
+    const existenceText =
+      existenceChecks.length > 0
+        ? existenceChecks
+            .map((c) => {
+              const sim = c.similarEntries.length > 0 ? `相近真实条目: ${c.similarEntries.join(', ')}` : '无相近条目';
+              return `- 查询 "${c.queryPath}": ${c.exists ? `EXISTS (${c.type})` : 'NOT FOUND ON DISK'}${c.nearestExistingParent ? ` | 最近存在的父目录: ${c.nearestExistingParent}` : ''} | ${sim}`;
+            })
+            .join('\n')
+        : '(用户未指定具体路径)';
+
+    const dirPrompt = [
+      `User Question: ${rawLatestText}`,
+      `Workspace Root: ${WORKSPACE_ROOT}`,
+      `<filesystem_verification>\n${existenceText}\n</filesystem_verification>`,
+      `<workspace_directories>\n${dirsOnly.join(', ') || '(无子目录)'}\n</workspace_directories>`,
+      `<workspace_files_sample>\n${filesSample.join(', ') || '(工作区为空)'}\n</workspace_files_sample>`,
+      `<turn_artifact_ledger>\n${ledgerText}\n</turn_artifact_ledger>`,
+      priorPlanDigest ? `<previous_assistant_reply_digest>\n${priorPlanDigest}\n</previous_assistant_reply_digest>` : '',
+      'Answer directly and accurately in the user language based STRICTLY on <filesystem_verification>, <workspace_directories>, and <turn_artifact_ledger>. If the requested path does not exist on disk and was only proposed in an earlier text/plan or failed to write, state that clearly and list what actually exists on disk, plus offer to create it if asked.',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const ansStart = Date.now();
+    dirSteps[1].estimatedTokens = estimateTokens(dirPrompt) + 80;
+    emit('plan_update', { steps: dirSteps.map((s) => ({ ...s })) });
+
+    const dirRes = await runIsolatedSubTurn(params, {
+      prompt: dirPrompt,
+      systemPrompt:
+        'You are Pi IDE assistant. Answer directory/file location questions directly from verified filesystem checks and artifact ledger without hallucinating missing paths. Keep thinking ultra-brief (<=80 words).',
+      tools: [],
+      thinkingLevel: 'LOW',
+      piThinkingOverride: effectiveBudget <= 16384 ? 'low' : undefined,
+      maxOutputTokens: 1200,
+      streamTextToClient: true,
+      streamThinkingToClient: true,
+    });
+    trackSubResult(dirRes);
+
+    dirSteps[1].durationMs = Date.now() - ansStart;
+    if (dirRes.error && !dirRes.text) {
+      dirSteps[1].status = 'error';
+      dirSteps[1].summary = dirRes.error;
+      emit('plan_update', { steps: dirSteps.map((s) => ({ ...s })) });
+      emit('error', { message: dirRes.error });
+    } else {
+      dirSteps[1].status = 'done';
+      dirSteps[1].summary = '已基于目录快照与历史账本直接回复（节省 4+ 次代码精读）';
+      emit('plan_update', { steps: dirSteps.map((s) => ({ ...s })) });
+    }
+
+    if (params.sessionId) {
+      recordTurnArtifact({
+        turnId: `turn_${Date.now()}`,
+        sessionId: params.sessionId,
+        userPrompt: rawLatestText.slice(0, 160),
+        writtenPaths: [],
+        suggestedPaths: extractSuggestedPathsFromText(dirRes.text),
+        summary: checkSummary,
+        timestamp: Date.now(),
+      });
+    }
+
+    emit('turn_done', { usage: { inputTokens: totalInTok, outputTokens: totalOutTok } });
+    emit('done', { aborted: signal.aborted || dirRes.aborted });
+    return;
+  }
+
+  // --- Tier 2 Fast-Path: Conversational Follow-Up Without New Code Files ---
+  const followUpIntent =
+    targetFiles.length === 0 &&
+    !wantsExecution &&
+    Boolean(priorPlanDigest) &&
+    rawLatestText.length <= 90 &&
+    /(?:为什么|刚才|上面|那段|那个方案|怎么理解|解释|第[一二三四五六1-6]步|详细说说|什么意思)/i.test(
+      rawLatestText
+    );
+
+  if (followUpIntent) {
+    routeKind = 'follow-up';
+    skippedSubCallsCount = 3;
+    const fuSteps: DecomposedStep[] = [
+      {
+        id: 'followup_context',
+        index: 1,
+        total: 2,
+        title: '读取上文方案摘要与会话产物账本',
+        kind: 'plan',
+        status: 'done',
+        durationMs: 5,
+        estimatedTokens: 0,
+        summary: '已命中本会话上文记忆（跳过源码重读）',
+      },
+      {
+        id: 'followup_reply',
+        index: 2,
+        total: 2,
+        title: '结合上下文直接生成回复',
+        kind: 'synthesize',
+        status: 'running',
+      },
+    ];
+    emit('plan_update', { steps: fuSteps.map((s) => ({ ...s })) });
+
+    const ledgerRecords = getRecentTurnArtifacts(params.sessionId, 3);
+    const ledgerSummary = ledgerRecords
+      .map((r, idx) => `Turn ${idx + 1}: written=[${r.writtenPaths.join(', ') || 'none'}] suggested=[${r.suggestedPaths.join(', ') || 'none'}]`)
+      .join('\n');
+
+    const fuPrompt = [
+      `Follow-up Question: ${rawLatestText}`,
+      `<previous_assistant_reply>\n${priorPlanDigest}\n</previous_assistant_reply>`,
+      ledgerSummary ? `<turn_artifact_ledger>\n${ledgerSummary}\n</turn_artifact_ledger>` : '',
+      'Respond concisely and directly in the user language based on the prior context.',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const fuStart = Date.now();
+    const fuRes = await runIsolatedSubTurn(params, {
+      prompt: fuPrompt,
+      systemPrompt:
+        'You are Pi IDE assistant. Answer follow-up questions concisely using prior turn context without unnecessary file reads.',
+      tools: [],
+      thinkingLevel: intermediateThinking,
+      piThinkingOverride: effectiveBudget <= 16384 ? 'low' : undefined,
+      maxOutputTokens: 1600,
+      streamTextToClient: true,
+      streamThinkingToClient: true,
+    });
+    trackSubResult(fuRes);
+
+    fuSteps[1].durationMs = Date.now() - fuStart;
+    fuSteps[1].status = fuRes.error && !fuRes.text ? 'error' : 'done';
+    fuSteps[1].summary = fuRes.error && !fuRes.text ? fuRes.error : '已基于会话上下文直接完成回复';
+    emit('plan_update', { steps: fuSteps.map((s) => ({ ...s })) });
+    if (fuRes.error && !fuRes.text) {
+      emit('error', { message: fuRes.error });
+    }
+    emit('turn_done', { usage: { inputTokens: totalInTok, outputTokens: totalOutTok } });
+    emit('done', { aborted: signal.aborted || fuRes.aborted });
+    return;
+  }
 
   const steps: DecomposedStep[] = [
     {
       id: 'step_index',
       index: 1,
       total: 3,
-      title: 'AST 语法树大纲提取与本地 RAG 检索',
+      title: '校验本地代码知识库与提取 AST 大纲',
       kind: 'plan',
       status: 'running',
     },
@@ -2550,12 +2850,20 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
   };
   emitPlan();
 
-  // Phase 1: Zero-token server-side AST Outline + Local RAG Retrieval
+  // Phase 1: Zero-token server-side Knowledge Store Check + AST Outline + Local RAG Retrieval
   const indexStart = Date.now();
   const primaryOutlines: FileOutline[] = [];
+  const cachedFileSlicesMap = new Map<string, ReturnType<typeof listValidCachedSlicesForFile>>();
   for (const f of targetFiles.slice(0, 3)) {
     try {
-      primaryOutlines.push(await extractFileOutline(f));
+      const preCheck = getCachedFileKnowledge(f, { bypassCache, trackMetrics: false });
+      if (preCheck.hit) cacheHitFilesCount++;
+      const outline = await extractFileOutline(f, bypassCache);
+      primaryOutlines.push(outline);
+      const validSlices = listValidCachedSlicesForFile(f, { bypassCache });
+      if (validSlices.length > 0) {
+        cachedFileSlicesMap.set(f, validSlices);
+      }
     } catch {
       // ignore missing file
     }
@@ -2596,10 +2904,146 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
     (sum, o) => sum + o.symbols.length,
     0
   );
+  const totalPreCachedSlices = Array.from(cachedFileSlicesMap.values()).reduce(
+    (sum, arr) => sum + arr.length,
+    0
+  );
   steps[0].status = 'done';
   steps[0].durationMs = Date.now() - indexStart;
   steps[0].estimatedTokens = 0;
-  steps[0].summary = `已提取 ${allOutlines.size} 个文件 AST 大纲（${totalSymbols} 个符号）、${ragMatches.length} 份 RAG 命中${projectBrief ? '及项目规范摘要' : ''}（0 LLM Token）`;
+  steps[0].summary = `提取 ${allOutlines.size} 个文件 AST 大纲（${totalSymbols} 符号）、${ragMatches.length} 份 RAG 命中${
+    cacheHitFilesCount > 0 || totalPreCachedSlices > 0
+      ? ` · 命中本地存储 ${cacheHitFilesCount} 文件 AST / ${totalPreCachedSlices} 段摘要`
+      : ''
+  }`;
+
+  const outlineBudget = Math.max(580, Math.floor(effectiveBudget * 0.11));
+  const outlineBlocks: string[] = [];
+  const perOutlineCap = Math.max(200, Math.floor(outlineBudget / Math.max(1, allOutlines.size)));
+  for (const outline of allOutlines.values()) {
+    outlineBlocks.push(
+      truncateTextToTokens(outline.rendered, perOutlineCap, '  ... [remaining outline symbols capped]')
+    );
+  }
+
+  // --- Tier 3 Fast-Path: Full Cache-Hit Code Q&A (skip Planner + Slice Reader LLM calls) ---
+  const canModifyOrRun = enabledTools.some((t) => t === 'write' || t === 'edit' || t === 'bash');
+  const explicitLineMention = /(?:第\s*\d+\s*行|\bL\d+|\bline\s+\d+)/i.test(rawLatestText);
+  const allTargetsWellCached =
+    !bypassCache &&
+    !wantsExecution &&
+    !explicitLineMention &&
+    primaryOutlines.length > 0 &&
+    primaryOutlines.every((o) => {
+      const slices = cachedFileSlicesMap.get(o.path) ?? [];
+      return o.totalLines <= 120 ? slices.length >= 1 : slices.length >= 2;
+    });
+
+  if (allTargetsWellCached) {
+    routeKind = 'cache-hit';
+    const cachedFindings: Array<{ title: string; summary: string }> = [];
+    for (const o of primaryOutlines) {
+      const slices = cachedFileSlicesMap.get(o.path) ?? [];
+      for (const sl of slices) {
+        cacheHitSlicesCount++;
+        skippedSubCallsCount++;
+        cachedFindings.push({
+          title: `复用缓存摘要 ${o.path} (L${sl.startLine}-${sl.endLine})`,
+          summary: sl.summary,
+        });
+      }
+    }
+    skippedSubCallsCount++; // Also skipped Planner LLM call!
+
+    steps[0].summary = `Hash 校验通过 · 命中本地存储 ${cacheHitFilesCount} 文件 AST 与 ${cacheHitSlicesCount} 段精读摘要（跳过 ${skippedSubCallsCount} 次模型调用）`;
+    const cacheSynthStep: DecomposedStep = {
+      id: 'step_cache_synth',
+      index: 2,
+      total: 2,
+      title: '基于本地存储摘要直接生成完整回答',
+      kind: 'synthesize',
+      status: 'running',
+    };
+    steps.push(cacheSynthStep);
+    emitPlan();
+
+    const cacheFindingsBudget =
+      effectiveBudget <= 8192
+        ? Math.min(1850, Math.floor(effectiveBudget * 0.25))
+        : Math.min(3600, Math.floor(effectiveBudget * 0.3));
+    const perCap = Math.min(
+      360,
+      Math.max(160, Math.floor(cacheFindingsBudget / Math.max(1, cachedFindings.length)))
+    );
+    const cachedFindingsText = cachedFindings
+      .map(
+        (f, idx) =>
+          `### Cached Slice ${idx + 1}: ${f.title}\n${truncateTextToTokens(f.summary, perCap, '...')}`
+      )
+      .join('\n\n');
+
+    const cacheSynthPrompt = [
+      `User Request:\n${truncateTextToTokens(userGoal, 280, '...')}`,
+      projectBrief ? `<project_rules>\n${truncateTextToTokens(projectBrief, 180, '...')}\n</project_rules>` : '',
+      outlineBlocks.length > 0
+        ? `<ast_outlines>\n${truncateTextToTokens(outlineBlocks.join('\n\n'), outlineBudget, '...')}\n</ast_outlines>`
+        : '',
+      `<cached_slice_summaries>\n${truncateTextToTokens(
+        cachedFindingsText,
+        cacheFindingsBudget,
+        '... [capped]'
+      )}\n</cached_slice_summaries>`,
+      customInstruction?.trim() ? `Additional Workspace Rules:\n${customInstruction.trim()}` : '',
+      'The code files have NOT changed since last analysis. Synthesize an accurate, actionable answer directly from the verified AST outlines and cached slice summaries, citing file paths and line ranges.',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const cacheSynthStart = Date.now();
+    cacheSynthStep.estimatedTokens = estimateTokens(cacheSynthPrompt) + 80;
+    emitPlan();
+
+    const cacheSynthRes = await runIsolatedSubTurn(params, {
+      prompt: cacheSynthPrompt,
+      systemPrompt:
+        'You are Pi. Answer accurately from verified cached AST outlines and slice summaries. Keep internal thinking brief (<=160 words).',
+      tools: [],
+      thinkingLevel: synthThinking,
+      piThinkingOverride: effectiveBudget <= 8192 ? 'low' : undefined,
+      maxOutputTokens: effectiveBudget <= 8192 ? 2600 : 4000,
+      streamTextToClient: true,
+      streamThinkingToClient: true,
+    });
+    trackSubResult(cacheSynthRes);
+
+    cacheSynthStep.durationMs = Date.now() - cacheSynthStart;
+    if (cacheSynthRes.error && !cacheSynthRes.text) {
+      cacheSynthStep.status = 'error';
+      cacheSynthStep.summary = cacheSynthRes.error;
+      emitPlan();
+      emit('error', { message: cacheSynthRes.error });
+    } else {
+      cacheSynthStep.status = 'done';
+      cacheSynthStep.summary = `已直接复用 ${cacheHitSlicesCount} 段本地缓存摘要完成回答（跳过 ${skippedSubCallsCount} 次模型精读）`;
+      emitPlan();
+    }
+
+    if (params.sessionId) {
+      recordTurnArtifact({
+        turnId: `turn_${Date.now()}`,
+        sessionId: params.sessionId,
+        userPrompt: rawLatestText.slice(0, 160),
+        writtenPaths: [],
+        suggestedPaths: extractSuggestedPathsFromText(cacheSynthRes.text),
+        summary: `命中本地缓存 ${cacheHitSlicesCount} 段摘要`,
+        timestamp: Date.now(),
+      });
+    }
+
+    emit('turn_done', { usage: { inputTokens: totalInTok, outputTokens: totalOutTok } });
+    emit('done', { aborted: signal.aborted || cacheSynthRes.aborted });
+    return;
+  }
 
   const planStep: DecomposedStep = {
     id: 'step_plan',
@@ -2612,16 +3056,6 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
   steps.push(planStep);
   emitPlan();
 
-  // Build bounded AST + RAG context for the model to choose line slices itself
-  const outlineBudget = Math.max(580, Math.floor(effectiveBudget * 0.11));
-  const outlineBlocks: string[] = [];
-  const perOutlineCap = Math.max(200, Math.floor(outlineBudget / Math.max(1, allOutlines.size)));
-  for (const outline of allOutlines.values()) {
-    outlineBlocks.push(
-      truncateTextToTokens(outline.rendered, perOutlineCap, '  ... [remaining outline symbols capped]')
-    );
-  }
-
   const ragHitsText = ragMatches
     .map((m) => {
       const linesStr = m.matchedLines
@@ -2631,8 +3065,6 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
     })
     .join('\n');
 
-  const { wantsExecution, wantsFileCreation } = detectExecutionIntent(rawLatestText);
-  const canModifyOrRun = enabledTools.some((t) => t === 'write' || t === 'edit' || t === 'bash');
   const plannerPrompt = [
     `Latest User Request: ${truncateTextToTokens(rawLatestText, 160, '...')}`,
     userGoal !== rawLatestText
@@ -2958,11 +3390,48 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
       try {
         const lineCount = Math.max(1, (task.endLine ?? 1) - (task.startLine ?? 1) + 1);
         const res = readWorkspaceFile(task.path!, task.startLine ?? 1, lineCount);
+        const cachedSlice = getCachedSliceSummary(
+          task.path!,
+          task.startLine ?? 1,
+          task.endLine ?? 1,
+          res.numbered,
+          { bypassCache }
+        );
+        if (cachedSlice) {
+          cacheHitSlicesCount++;
+          skippedSubCallsCount++;
+          routeKind = 'incremental';
+          uiStep.status = 'done';
+          uiStep.durationMs = Date.now() - stepStart;
+          uiStep.estimatedTokens = 0;
+          uiStep.summary = `[命中本地缓存摘要 · 跳过模型精读]\n${cachedSlice.summary}`;
+          findings.push({ title: task.title, summary: cachedSlice.summary });
+          emitPlan();
+          emit('engine_trace', {
+            engine: params.engine || 'gemini',
+            command: lastTrace?.command,
+            pid: collectedPids[collectedPids.length - 1],
+            piPath: lastTrace?.piPath,
+            resolvedModel: lastTrace?.resolvedModel || params.model,
+            cwd: WORKSPACE_ROOT,
+            rpcEvents: lastTrace?.rpcEvents,
+            subRunsCount,
+            cacheHitFiles: cacheHitFilesCount,
+            cacheHitSlices: cacheHitSlicesCount,
+            freshlyReadSlices: freshlyReadSlicesCount,
+            skippedSubCalls: skippedSubCallsCount,
+            routeKind,
+            bypassedCache: bypassCache,
+          } satisfies EngineTrace);
+          continue;
+        }
+
         const boundedSlice = truncateTextToTokens(
           res.numbered,
           maxChunkTokens,
           '... [slice capped to fit context budget]'
         );
+        (task as PlannedSubTask & { _rawSliceNumbered?: string })._rawSliceNumbered = res.numbered;
         subPrompt = [
           `User Goal: ${truncateTextToTokens(userGoal, 200, '...')}`,
           `Selected Reason: ${task.reason || 'relevant code section'}`,
@@ -3202,6 +3671,22 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
       const clippedSummary = truncateTextToTokens(summaryText, 260, '...');
       uiStep.summary = clippedSummary;
       findings.push({ title: task.title, summary: clippedSummary });
+
+      if (task.action === 'slice' && task.path) {
+        freshlyReadSlicesCount++;
+        const rawSliceNumbered = (task as PlannedSubTask & { _rawSliceNumbered?: string })
+          ._rawSliceNumbered;
+        if (rawSliceNumbered) {
+          upsertCachedSliceSummary(task.path, {
+            startLine: task.startLine ?? 1,
+            endLine: task.endLine ?? 1,
+            sliceContent: rawSliceNumbered,
+            summary: clippedSummary,
+            model: params.model,
+            outline: allOutlines.get(task.path),
+          });
+        }
+      }
     }
     emitPlan();
   }
@@ -3305,8 +3790,28 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
     }
   } else {
     synthStep.status = 'done';
-    synthStep.summary = `已输出最终回答（共 ${subRunsCount} 次独立微上下文调用）`;
+    synthStep.summary = `已输出最终回答（共 ${subRunsCount} 次微上下文调用${
+      cacheHitSlicesCount > 0 ? ` · 复用 ${cacheHitSlicesCount} 段本地缓存` : ''
+    }）`;
     emitPlan();
+  }
+
+  if (params.sessionId) {
+    const writtenPaths = executedMutations
+      .map((m) => m.replace(/^(?:write|edit|bash):\s*/i, '').trim())
+      .filter(Boolean);
+    const suggestedPaths = extractSuggestedPathsFromText(synthRes.text).filter(
+      (p) => !writtenPaths.some((w) => w.includes(p))
+    );
+    recordTurnArtifact({
+      turnId: `turn_${Date.now()}`,
+      sessionId: params.sessionId,
+      userPrompt: rawLatestText.slice(0, 160),
+      writtenPaths,
+      suggestedPaths,
+      summary: synthStep.summary || '',
+      timestamp: Date.now(),
+    });
   }
 
   emit('turn_done', {

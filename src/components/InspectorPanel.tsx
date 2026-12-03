@@ -16,11 +16,14 @@ import type {
   ExecutionMode,
   ModelSettings,
   PiPoolEntryInfo,
+  StorageConfig,
+  StorageStatusSnapshot,
   ThinkingOption,
   ToolName,
 } from '../types/pi';
+import { StoragePanel } from './StoragePanel';
 
-export type InspectorTab = 'model' | 'tools';
+export type InspectorTab = 'model' | 'tools' | 'storage';
 
 interface InspectorPanelProps {
   activeTab: InspectorTab;
@@ -33,6 +36,17 @@ interface InspectorPanelProps {
   onApplyToolPreset: (preset: 'full' | 'compact' | 'readonly' | 'chat') => void;
   customInstruction: string;
   onChangeCustomInstruction: (val: string) => void;
+  storageStatus: StorageStatusSnapshot | null;
+  loadingStorage: boolean;
+  onRefreshStorageStatus: () => Promise<void>;
+  onSaveStorageConfig: (params: {
+    config: Partial<StorageConfig>;
+    applyAsDefault: boolean;
+    migrateExisting: boolean;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  onResetStorageConfig: () => Promise<void>;
+  onRebuildStorageIndex: (targetPath?: string) => Promise<void>;
+  onClearStorageCache: (mode: 'all' | 'expired' | 'file', targetPath?: string) => Promise<void>;
 }
 
 const ALL_TOOL_INFO: Array<{ name: ToolName; title: string; desc: string; category: string }> = [
@@ -78,6 +92,13 @@ export function InspectorPanel({
   onApplyToolPreset,
   customInstruction,
   onChangeCustomInstruction,
+  storageStatus,
+  loadingStorage,
+  onRefreshStorageStatus,
+  onSaveStorageConfig,
+  onResetStorageConfig,
+  onRebuildStorageIndex,
+  onClearStorageCache,
 }: InspectorPanelProps) {
   const [checkingEngine, setCheckingEngine] = useState(false);
   const [testingModel, setTestingModel] = useState(false);
@@ -751,6 +772,17 @@ export function InspectorPanel({
             />
           </div>
         </div>
+      )}
+      {activeTab === 'storage' && (
+        <StoragePanel
+          status={storageStatus}
+          loading={loadingStorage}
+          onRefresh={onRefreshStorageStatus}
+          onSaveConfig={onSaveStorageConfig}
+          onResetConfig={onResetStorageConfig}
+          onRebuildIndex={onRebuildStorageIndex}
+          onClearCache={onClearStorageCache}
+        />
       )}
     </div>
   );

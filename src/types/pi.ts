@@ -31,6 +31,87 @@ export interface EngineStatus {
   openaiKeyConfigured: boolean;
 }
 
+export type StorageMode = 'central' | 'workspace-local' | 'custom';
+
+export type StorageValidationMode = 'sha256' | 'mtime-size' | 'manual';
+
+export interface StorageScopeConfig {
+  astOutlines: boolean;
+  sliceSummaries: boolean;
+  dirSnapshot: boolean;
+  turnArtifacts: boolean;
+}
+
+export interface StorageLimitsConfig {
+  maxFiles: number;
+  maxSlicesPerFile: number;
+  maxFileSizeKb: number;
+  maxTotalStorageMb: number;
+  ttlDays: number;
+}
+
+export interface StorageConfig {
+  storageMode: StorageMode;
+  customDir: string;
+  workspaceSubdir: string;
+  scope: StorageScopeConfig;
+  validationMode: StorageValidationMode;
+  limits: StorageLimitsConfig;
+  ignoreDirs: string[];
+}
+
+export interface CachedSliceSummary {
+  startLine: number;
+  endLine: number;
+  sliceHash: string;
+  summary: string;
+  model: string;
+  updatedAt: number;
+  lastHitAt: number;
+}
+
+export interface StorageFileOverview {
+  path: string;
+  sha256Short: string;
+  valid: boolean;
+  staleReason?: string;
+  totalLines: number;
+  symbolCount: number;
+  sliceCount: number;
+  approxBytes: number;
+  updatedAt: number;
+  lastHitAt: number;
+  slices: Array<{
+    startLine: number;
+    endLine: number;
+    summary: string;
+    model: string;
+    updatedAt: number;
+  }>;
+}
+
+export interface StorageStatusSnapshot {
+  workspaceRoot: string;
+  workspaceHash: string;
+  config: StorageConfig;
+  isWorkspaceOverride: boolean;
+  resolvedDir: string;
+  resolvedStoreFile: string;
+  writable: boolean;
+  error?: string;
+  totalBytes: number;
+  fileCount: number;
+  sliceCount: number;
+  ledgerTurnCount: number;
+  dirSnapshotCount: number;
+  sessionHits: number;
+  sessionMisses: number;
+  lastUpdatedAt: number | null;
+  files: StorageFileOverview[];
+}
+
+export type QueryRouteKind = 'dir-check' | 'follow-up' | 'cache-hit' | 'incremental' | 'full';
+
 export interface EngineTrace {
   engine: EngineMode;
   command?: string;
@@ -42,6 +123,12 @@ export interface EngineTrace {
   rpcEvents?: string[];
   subRunsCount?: number;
   pooled?: boolean;
+  cacheHitFiles?: number;
+  cacheHitSlices?: number;
+  freshlyReadSlices?: number;
+  skippedSubCalls?: number;
+  routeKind?: QueryRouteKind;
+  bypassedCache?: boolean;
 }
 
 export interface PiPoolEntryInfo {
@@ -131,6 +218,7 @@ export interface ChatMessage {
     outputTokens?: number;
   };
   aborted?: boolean;
+  bypassedCache?: boolean;
 }
 
 export interface SessionRecord {

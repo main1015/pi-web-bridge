@@ -2,6 +2,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { WORKSPACE_ROOT, resolveSafePath } from './workspace.ts';
+import type { StorageStatusSnapshot } from '../src/types/pi.ts';
+import {
+  buildFreshWorkspaceDirectorySnapshot,
+  getActiveIgnoreDirs,
+  getActiveStorageConfig,
+  getCachedFileKnowledge,
+  getStorageStatusSnapshot,
+  invalidateCachedFiles,
+  upsertCachedOutline,
+} from './knowledgeStore.ts';
 
 export interface SymbolOutlineItem {
   kind: 'class' | 'function' | 'method' | 'route' | 'interface' | 'type' | 'section' | 'const';
@@ -589,7 +599,14 @@ function renderOutlineText(
   return [header, impLine, 'AST Outline:', ...symLines].filter(Boolean).join('\n');
 }
 
-export function extractFileOutlineSync(relPath: string): FileOutline {
+export function extractFileOutlineSync(relPath: string, bypassCache = false): FileOutline {
+  if (!bypassCache) {
+    const cached = getCachedFileKnowledge(relPath, { trackMetrics: false });
+    if (cached.hit && cached.entry?.outline) {
+      return cached.entry.outline as FileOutline;
+    }
+  }
+
   const fullPath = resolveSafePath(relPath);
   const stat = fs.statSync(fullPath);
   if (!stat.isFile()) {
@@ -614,7 +631,7 @@ export function extractFileOutlineSync(relPath: string): FileOutline {
     parsed = extractGenericOutline(ext, raw);
   }
 
-  return {
+  const outline: FileOutline = {
     path: relPath,
     language,
     totalLines: parsed.totalLines,
@@ -622,16 +639,31 @@ export function extractFileOutlineSync(relPath: string): FileOutline {
     symbols: parsed.symbols,
     rendered: renderOutlineText(relPath, parsed.totalLines, parsed.imports, parsed.symbols),
   };
+  upsertCachedOutline(relPath, outline, raw);
+  return outline;
 }
 
-export async function extractFileOutline(relPath: string): Promise<FileOutline> {
+export async function extractFileOutline(
+  relPath: string,
+  bypassCache = false
+): Promise<FileOutline> {
+  if (!bypassCache) {
+    const cached = getCachedFileKnowledge(relPath, { trackMetrics: true });
+    if (cached.hit && cached.entry?.outline) {
+      return cached.entry.outline as FileOutline;
+    }
+  }
+
   const fullPath = resolveSafePath(relPath);
   const stat = fs.statSync(fullPath);
   if (!stat.isFile()) {
     throw new Error(`Not a file: ${relPath}`);
   }
   const ext = path.extname(relPath).toLowerCase();
-  const raw = stat.size > 512 * 1024 ? fs.readFileSync(fullPath, 'utf8').slice(0, 512 * 1024) : fs.readFileSync(fullPath, 'utf8');
+  const raw =
+    stat.size > 512 * 1024
+      ? fs.readFileSync(fullPath, 'utf8').slice(0, 512 * 1024)
+      : fs.readFileSync(fullPath, 'utf8');
 
   let parsed: { totalLines: number; imports: string[]; symbols: SymbolOutlineItem[] };
   let language = ext.replace(/^\./, '') || 'text';
@@ -646,7 +678,7 @@ export async function extractFileOutline(relPath: string): Promise<FileOutline> 
     parsed = extractGenericOutline(ext, raw);
   }
 
-  return {
+  const outline: FileOutline = {
     path: relPath,
     language,
     totalLines: parsed.totalLines,
@@ -654,6 +686,8 @@ export async function extractFileOutline(relPath: string): Promise<FileOutline> 
     symbols: parsed.symbols,
     rendered: renderOutlineText(relPath, parsed.totalLines, parsed.imports, parsed.symbols),
   };
+  upsertCachedOutline(relPath, outline, raw);
+  return outline;
 }
 
 function buildSearchTerms(query: string): string[] {
@@ -687,10 +721,15 @@ function buildSearchTerms(query: string): string[] {
 }
 
 function collectCandidateCodeFiles(maxFiles = 350): string[] {
+  const { config } = getActiveStorageConfig(WORKSPACE_ROOT);
+  const dynamicSkip = getActiveIgnoreDirs(WORKSPACE_ROOT);
+  const maxFileBytes = config.limits.maxFileSizeKb * 1024;
+  const effectiveMax = Math.min(maxFiles, config.limits.maxFiles);
+
   const results: string[] = [];
   const queue: string[] = [WORKSPACE_ROOT];
 
-  while (queue.length > 0 && results.length < maxFiles) {
+  while (queue.length > 0 && results.length < effectiveMax) {
     const dir = queue.shift()!;
     let entries: fs.Dirent[];
     try {
@@ -706,9 +745,9 @@ function collectCandidateCodeFiles(maxFiles = 350): string[] {
         if (!CODE_EXTENSIONS.has(ext)) continue;
         const abs = path.join(dir, entry.name);
         try {
-          if (fs.statSync(abs).size <= 250 * 1024) {
+          if (fs.statSync(abs).size <= maxFileBytes) {
             results.push(path.relative(WORKSPACE_ROOT, abs));
-            if (results.length >= maxFiles) break;
+            if (results.length >= effectiveMax) break;
           }
         } catch {
           // ignore
@@ -716,7 +755,9 @@ function collectCandidateCodeFiles(maxFiles = 350): string[] {
       }
     }
     for (const entry of entries) {
-      if (entry.name.startsWith('.') || SKIP_DIRS.has(entry.name)) continue;
+      if (entry.name.startsWith('.') || SKIP_DIRS.has(entry.name) || dynamicSkip.has(entry.name)) {
+        continue;
+      }
       if (entry.isDirectory()) {
         queue.push(path.join(dir, entry.name));
       }
@@ -724,6 +765,31 @@ function collectCandidateCodeFiles(maxFiles = 350): string[] {
   }
 
   return results;
+}
+
+export async function rebuildWorkspaceKnowledgeIndex(
+  targetRelPath?: string
+): Promise<StorageStatusSnapshot> {
+  if (targetRelPath) {
+    invalidateCachedFiles([targetRelPath]);
+    try {
+      await extractFileOutline(targetRelPath, true);
+    } catch {
+      // ignore missing/invalid single target
+    }
+    return getStorageStatusSnapshot(WORKSPACE_ROOT);
+  }
+
+  buildFreshWorkspaceDirectorySnapshot(240);
+  const candidates = collectCandidateCodeFiles(200);
+  for (const relPath of candidates.slice(0, 60)) {
+    try {
+      await extractFileOutline(relPath, false);
+    } catch {
+      // ignore unreadable file
+    }
+  }
+  return getStorageStatusSnapshot(WORKSPACE_ROOT);
 }
 
 export async function searchWorkspaceRag(

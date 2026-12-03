@@ -9,6 +9,7 @@ import {
   CircleDashed,
   Columns2,
   Cpu,
+  Database,
   FileCode2,
   GitBranch,
   GitCompareArrows,
@@ -19,6 +20,7 @@ import {
   PanelLeft,
   PanelRight,
   Plus,
+  RefreshCw,
   RotateCcw,
   Search,
   ShieldCheck,
@@ -47,6 +49,8 @@ import type {
   SessionRecord,
   SessionSummary,
   ShellHistoryEntry,
+  StorageConfig,
+  StorageStatusSnapshot,
   ToolCallEvent,
   ToolName,
   WorkbenchLayoutMode,
@@ -294,8 +298,30 @@ function DecomposedStepsPanel({ steps }: { steps: DecomposedStep[] }) {
   );
 }
 
+function formatCacheRouteHint(trace: EngineTrace): string {
+  const parts: string[] = [];
+  if (trace.bypassedCache) {
+    parts.push('已绕过缓存强制重读');
+  } else if (trace.routeKind === 'dir-check') {
+    parts.push('目录/产物直答 · 0 源码精读');
+  } else if (trace.routeKind === 'follow-up') {
+    parts.push('会话上文直答 · 跳过重读');
+  } else if (trace.routeKind === 'cache-hit') {
+    parts.push(
+      `命中本地存储 ${trace.cacheHitFiles ?? 0} 文件 / ${trace.cacheHitSlices ?? 0} 摘要`
+    );
+  } else if (trace.cacheHitSlices && trace.cacheHitSlices > 0) {
+    parts.push(`增量复用 ${trace.cacheHitSlices} 摘要 · 新读 ${trace.freshlyReadSlices ?? 0}`);
+  }
+  if (trace.skippedSubCalls && trace.skippedSubCalls > 0) {
+    parts.push(`节省 ${trace.skippedSubCalls} 次调用`);
+  }
+  return parts.join(' · ');
+}
+
 function EngineTraceStrip({ trace, model }: { trace: EngineTrace; model?: string }) {
   const [open, setOpen] = useState(false);
+  const cacheHint = formatCacheRouteHint(trace);
 
   if (trace.engine !== 'pi-rpc') {
     const label =
@@ -310,6 +336,7 @@ function EngineTraceStrip({ trace, model }: { trace: EngineTrace; model?: string
         {trace.subRunsCount && trace.subRunsCount > 1
           ? ` · 多步拆解 ${trace.subRunsCount} 次`
           : ''}
+        {cacheHint ? ` · ${cacheHint}` : ''}
       </div>
     );
   }
@@ -374,6 +401,12 @@ function EngineTraceStrip({ trace, model }: { trace: EngineTrace; model?: string
             <div className="break-all">
               <span className="text-slate-400 dark:text-slate-500">工作目录：</span>
               {trace.cwd}
+            </div>
+          )}
+          {cacheHint && (
+            <div className="break-words text-emerald-700 dark:text-emerald-400">
+              <span className="text-slate-400 dark:text-slate-500">知识存储命中：</span>
+              {cacheHint}
             </div>
           )}
           {trace.rpcEvents && trace.rpcEvents.length > 0 && (
@@ -578,6 +611,10 @@ export default function App() {
   const [showChatLocator, setShowChatLocator] = useState(false);
   const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
 
+  const [storageStatus, setStorageStatus] = useState<StorageStatusSnapshot | null>(null);
+  const [loadingStorage, setLoadingStorage] = useState(false);
+  const [bypassCache, setBypassCache] = useState(false);
+
   useEffect(() => {
     return () => {
       shellEventSourceRef.current?.close();
@@ -619,6 +656,83 @@ export default function App() {
       // ignore
     }
   }, []);
+
+  const refreshStorageStatus = useCallback(async () => {
+    setLoadingStorage(true);
+    try {
+      const res = await fetch('/api/storage/status');
+      if (res.ok) {
+        const data = (await res.json()) as { status?: StorageStatusSnapshot };
+        if (data.status) setStorageStatus(data.status);
+      }
+    } catch {
+      // ignore
+    } finally {
+      setLoadingStorage(false);
+    }
+  }, []);
+
+  const handleSaveStorageConfig = useCallback(
+    async (params: {
+      config: Partial<StorageConfig>;
+      applyAsDefault: boolean;
+      migrateExisting: boolean;
+    }): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        const res = await fetch('/api/storage/config', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(params),
+        });
+        const data = (await res.json()) as { ok?: boolean; status?: StorageStatusSnapshot; error?: string };
+        if (!res.ok) {
+          return { ok: false, error: data.error || '保存配置失败' };
+        }
+        if (data.status) setStorageStatus(data.status);
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : '网络请求失败' };
+      }
+    },
+    []
+  );
+
+  const handleResetStorageConfig = useCallback(async () => {
+    const res = await fetch('/api/storage/config/reset', { method: 'POST' });
+    if (res.ok) {
+      const data = (await res.json()) as { status?: StorageStatusSnapshot };
+      if (data.status) setStorageStatus(data.status);
+    }
+  }, []);
+
+  const handleRebuildStorageIndex = useCallback(async (targetPath?: string) => {
+    const res = await fetch('/api/storage/rebuild', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: targetPath }),
+    });
+    if (!res.ok) {
+      const err = (await res.json()) as { error?: string };
+      throw new Error(err.error || '重建索引失败');
+    }
+    const data = (await res.json()) as { status?: StorageStatusSnapshot };
+    if (data.status) setStorageStatus(data.status);
+  }, []);
+
+  const handleClearStorageCache = useCallback(
+    async (mode: 'all' | 'expired' | 'file', targetPath?: string) => {
+      const res = await fetch('/api/storage/clear', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode, path: targetPath }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { status?: StorageStatusSnapshot };
+        if (data.status) setStorageStatus(data.status);
+      }
+    },
+    []
+  );
 
   const refreshSessions = useCallback(async () => {
     try {
@@ -765,6 +879,7 @@ export default function App() {
     refreshSessions();
     refreshWorkspaceTree();
     refreshEngineStatus(modelSettings.piCommand);
+    refreshStorageStatus();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -872,8 +987,13 @@ export default function App() {
   }, [handleAbort, isStreaming, showQuickOpen]);
 
   const runAgentTurn = useCallback(
-    async (sessionSnapshot: SessionRecord, overrideSettings?: ModelSettings) => {
+    async (
+      sessionSnapshot: SessionRecord,
+      overrideSettings?: ModelSettings,
+      options?: { bypassCache?: boolean }
+    ) => {
       const effectiveSettings = overrideSettings ?? modelSettings;
+      const shouldBypassCache = options?.bypassCache ?? bypassCache;
       setIsStreaming(true);
       setErrorBanner(null);
 
@@ -892,6 +1012,7 @@ export default function App() {
         timestamp: Date.now(),
         model: effectiveSettings.model,
         engine: effectiveSettings.engine,
+        bypassedCache: shouldBypassCache || undefined,
       };
 
       const messagesWithPlaceholder = [...sessionSnapshot.messages, initialAssistant];
@@ -927,6 +1048,7 @@ export default function App() {
             executionMode:
               effectiveSettings.executionMode ??
               (effectiveSettings.engine === 'gemini' ? 'single' : 'decomposed'),
+            bypassCache: shouldBypassCache,
             messages: sessionSnapshot.messages,
             model: effectiveSettings.model,
             thinkingLevel: effectiveSettings.thinkingLevel,
@@ -1055,9 +1177,27 @@ export default function App() {
         abortControllerRef.current = null;
         setIsStreaming(false);
         await persistSession(latestSession);
+        void refreshStorageStatus();
       }
     },
-    [customInstruction, modelSettings, persistSession, refreshWorkspaceTree]
+    [bypassCache, customInstruction, modelSettings, persistSession, refreshStorageStatus, refreshWorkspaceTree]
+  );
+
+  const handleForceRereadAssistantMessage = useCallback(
+    async (assistantMsgId: string) => {
+      if (isStreaming) return;
+      const idx = activeSession.messages.findIndex((m) => m.id === assistantMsgId);
+      if (idx <= 0) return;
+      const slicedMessages = activeSession.messages.slice(0, idx);
+      const nextSession: SessionRecord = {
+        ...activeSession,
+        updatedAt: Date.now(),
+        messages: slicedMessages,
+      };
+      setActiveSession(nextSession);
+      await runAgentTurn(nextSession, undefined, { bypassCache: true });
+    },
+    [activeSession, isStreaming, runAgentTurn]
   );
 
   const handleSend = useCallback(
@@ -1277,11 +1417,12 @@ export default function App() {
         body: JSON.stringify({ path, type, content: '' }),
       });
       await refreshWorkspaceTree(type === 'file' ? path : undefined);
+      void refreshStorageStatus();
       if (type === 'file') {
         await openFile(path, { focusEditor: true });
       }
     },
-    [openFile, refreshWorkspaceTree]
+    [openFile, refreshStorageStatus, refreshWorkspaceTree]
   );
 
   const handleDeleteFile = useCallback(
@@ -1297,8 +1438,9 @@ export default function App() {
         return next;
       });
       await refreshWorkspaceTree();
+      void refreshStorageStatus();
     },
-    [activeTabPath, refreshWorkspaceTree]
+    [activeTabPath, refreshStorageStatus, refreshWorkspaceTree]
   );
 
   const handleChangeTabContent = useCallback((path: string, value: string) => {
@@ -1319,9 +1461,10 @@ export default function App() {
           prev.map((t) => (t.path === path ? { ...t, savedContent: tab.content } : t))
         );
         await refreshWorkspaceTree();
+        void refreshStorageStatus();
       }
     },
-    [refreshWorkspaceTree]
+    [refreshStorageStatus, refreshWorkspaceTree]
   );
 
   const handleCloseTab = useCallback(
@@ -1398,11 +1541,12 @@ export default function App() {
           }
         }
         await refreshWorkspaceTree();
+        void refreshStorageStatus();
       } finally {
         setRollingBack(false);
       }
     },
-    [refreshWorkspaceTree]
+    [refreshStorageStatus, refreshWorkspaceTree]
   );
 
   const handleResetWorkspace = useCallback(
@@ -1422,8 +1566,9 @@ export default function App() {
       setDiffReview(null);
       setActiveDiffCheckpoint(null);
       await refreshWorkspaceTree(null);
+      void refreshStorageStatus();
     },
-    [refreshWorkspaceTree]
+    [refreshStorageStatus, refreshWorkspaceTree]
   );
 
   const handleSelectWorkspace = useCallback(
@@ -1469,6 +1614,7 @@ export default function App() {
           return updated;
         });
 
+        void refreshStorageStatus();
         if (nextFiles.length > 0) {
           const preferred =
             nextFiles.find((f) => f === 'README.md') ||
@@ -1483,7 +1629,7 @@ export default function App() {
         return err instanceof Error ? err.message : '网络请求失败';
       }
     },
-    [openFile]
+    [openFile, refreshStorageStatus]
   );
 
   const handleStartShell = useCallback(
@@ -1993,7 +2139,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => setRightTab('tools')}
-                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium transition-colors ${
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                       rightTab === 'tools'
                         ? 'bg-white dark:bg-slate-950 text-slate-950 dark:text-white shadow-xs'
                         : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -2001,6 +2147,21 @@ export default function App() {
                   >
                     <ShieldCheck className="w-3 h-3" />
                     <span>工具</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRightTab('storage');
+                      void refreshStorageStatus();
+                    }}
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      rightTab === 'storage'
+                        ? 'bg-white dark:bg-slate-950 text-slate-950 dark:text-white shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    <Database className="w-3 h-3" />
+                    <span>存储</span>
                   </button>
                 </div>
 
@@ -2200,12 +2361,28 @@ export default function App() {
                                   <EngineTraceStrip trace={msg.trace} model={msg.model} />
                                 )}
 
-                                {msg.usage && (msg.usage.inputTokens || msg.usage.outputTokens) ? (
-                                  <div className="text-[11px] text-slate-400 dark:text-slate-500 font-mono tabular-nums pt-0.5">
-                                    输入 {msg.usage.inputTokens ?? 0} tokens · 输出{' '}
-                                    {msg.usage.outputTokens ?? 0} tokens
-                                  </div>
-                                ) : null}
+                                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                                  {msg.usage && (msg.usage.inputTokens || msg.usage.outputTokens) ? (
+                                    <div className="text-[11px] text-slate-400 dark:text-slate-500 font-mono tabular-nums">
+                                      输入 {msg.usage.inputTokens ?? 0} tokens · 输出{' '}
+                                      {msg.usage.outputTokens ?? 0} tokens
+                                    </div>
+                                  ) : (
+                                    <span />
+                                  )}
+
+                                  {!isStreaming && (msg.content || msg.aborted) && (
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleForceRereadAssistantMessage(msg.id)}
+                                      title="绕过本地存储缓存，重新读取最新磁盘源码再回答"
+                                      className="inline-flex items-center gap-1 text-[11px] text-slate-400 dark:text-slate-500 hover:text-slate-900 dark:hover:text-slate-200 transition-colors"
+                                    >
+                                      <RefreshCw className="w-3 h-3" />
+                                      <span>强制重读</span>
+                                    </button>
+                                  )}
+                                </div>
                               </div>
                             )}
                           </div>
@@ -2299,6 +2476,8 @@ export default function App() {
                         onChangeExecutionMode={(executionMode) =>
                           handleChangeModelSettings({ executionMode })
                         }
+                        bypassCache={bypassCache}
+                        onToggleBypassCache={() => setBypassCache((v) => !v)}
                         enabledTools={activeSession.enabledTools}
                         onOpenModelTab={() => setRightTab('model')}
                         onOpenToolsTab={() => setRightTab('tools')}
@@ -2318,6 +2497,13 @@ export default function App() {
                   onApplyToolPreset={handleApplyToolPreset}
                   customInstruction={customInstruction}
                   onChangeCustomInstruction={setCustomInstruction}
+                  storageStatus={storageStatus}
+                  loadingStorage={loadingStorage}
+                  onRefreshStorageStatus={refreshStorageStatus}
+                  onSaveStorageConfig={handleSaveStorageConfig}
+                  onResetStorageConfig={handleResetStorageConfig}
+                  onRebuildStorageIndex={handleRebuildStorageIndex}
+                  onClearStorageCache={handleClearStorageCache}
                 />
               )}
             </main>
