@@ -40,6 +40,9 @@ function buildMessageSearchText(msg: ChatMessage): string {
   if (msg.attachedFiles?.length) {
     parts.push(msg.attachedFiles.join(' '));
   }
+  if (msg.attachedImages?.length) {
+    parts.push(`图片 ${msg.attachedImages.map((img) => img.name).join(' ')}`);
+  }
   if (msg.toolCalls?.length) {
     for (const tc of msg.toolCalls) {
       parts.push(tc.name);
@@ -327,6 +330,9 @@ export function ChatLocator({
                 </button>
 
                 <div className="flex items-center gap-2 shrink-0 text-[11px] font-mono tabular-nums text-slate-400 dark:text-slate-500">
+                  {(turn.userMessage.attachedImages?.length ?? 0) > 0 && (
+                    <span>{turn.userMessage.attachedImages!.length} 图</span>
+                  )}
                   {turn.toolCount > 0 && <span>{turn.toolCount} 工具</span>}
                   {turn.hasCheckpoint && (
                     <span className="text-emerald-600 dark:text-emerald-400">检查点</span>

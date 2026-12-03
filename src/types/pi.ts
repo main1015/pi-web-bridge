@@ -200,6 +200,16 @@ export interface CheckpointRecord {
   changedFiles: CheckpointFileDiff[];
 }
 
+export interface ChatImageAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  data: string;
+  sizeBytes: number;
+  width?: number;
+  height?: number;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant' | 'system';
@@ -209,6 +219,7 @@ export interface ChatMessage {
   planSteps?: DecomposedStep[];
   checkpoint?: CheckpointRecord;
   attachedFiles?: string[];
+  attachedImages?: ChatImageAttachment[];
   timestamp: number;
   model?: string;
   engine?: EngineMode;

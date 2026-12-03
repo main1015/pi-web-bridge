@@ -26,6 +26,7 @@ import {
   ShieldCheck,
   Sun,
   Terminal,
+  X,
 } from 'lucide-react';
 import { ChatLocator } from './components/ChatLocator';
 import { DirectoryPickerModal } from './components/DirectoryPickerModal';
@@ -37,6 +38,7 @@ import { Sidebar } from './components/Sidebar';
 import { StreamingShellDrawer } from './components/StreamingShellDrawer';
 import { ToolCallBlock } from './components/ToolCallBlock';
 import type {
+  ChatImageAttachment,
   ChatMessage,
   CheckpointRecord,
   DecomposedStep,
@@ -61,6 +63,72 @@ import type {
 const MonacoWorkbench = lazy(() =>
   import('./components/MonacoWorkbench').then((m) => ({ default: m.MonacoWorkbench }))
 );
+
+const MAX_CHAT_IMAGES = 6;
+
+async function readImageAttachmentFromFile(file: File): Promise<ChatImageAttachment> {
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ''));
+    reader.onerror = () => reject(new Error(`读取图片失败: ${file.name}`));
+    reader.readAsDataURL(file);
+  });
+
+  const base64Original = dataUrl.split(',')[1] || '';
+  const dims = await new Promise<{ width: number; height: number } | null>((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve({ width: img.naturalWidth, height: img.naturalHeight });
+    img.onerror = () => resolve(null);
+    img.src = dataUrl;
+  });
+
+  const mimeType = file.type || 'image/png';
+  const needsResize =
+    file.size > 2 * 1024 * 1024 ||
+    (dims !== null && (dims.width > 2200 || dims.height > 2200));
+
+  if (needsResize && dims && mimeType !== 'image/gif') {
+    const maxDim = 2048;
+    const scale = Math.min(1, maxDim / Math.max(dims.width, dims.height));
+    const targetW = Math.max(1, Math.round(dims.width * scale));
+    const targetH = Math.max(1, Math.round(dims.height * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      const imgEl = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('图片解码失败'));
+        el.src = dataUrl;
+      });
+      ctx.drawImage(imgEl, 0, 0, targetW, targetH);
+      const outMime = mimeType === 'image/webp' ? 'image/webp' : 'image/jpeg';
+      const compressedUrl = canvas.toDataURL(outMime, 0.88);
+      const compressedBase64 = compressedUrl.split(',')[1] || base64Original;
+      return {
+        id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        name: file.name || `screenshot_${Date.now()}.jpg`,
+        mimeType: outMime,
+        data: compressedBase64,
+        sizeBytes: Math.floor((compressedBase64.length * 3) / 4),
+        width: targetW,
+        height: targetH,
+      };
+    }
+  }
+
+  return {
+    id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    name: file.name || `image_${Date.now()}.png`,
+    mimeType,
+    data: base64Original,
+    sizeBytes: file.size || Math.floor((base64Original.length * 3) / 4),
+    width: dims?.width,
+    height: dims?.height,
+  };
+}
 
 const ALL_TOOLS: ToolName[] = ['read', 'write', 'edit', 'bash', 'grep', 'find', 'ls'];
 const COMPACT_TOOLS: ToolName[] = ['read', 'write', 'edit', 'bash'];
@@ -590,6 +658,14 @@ export default function App() {
 
   const [input, setInput] = useState('');
   const [attachedFiles, setAttachedFiles] = useState<string[]>([]);
+  const [attachedImages, setAttachedImages] = useState<ChatImageAttachment[]>([]);
+  const [previewImage, setPreviewImage] = useState<{
+    src: string;
+    name: string;
+    sizeBytes?: number;
+    width?: number;
+    height?: number;
+  } | null>(null);
   const [customInstruction, setCustomInstruction] = useState('');
   const [isStreaming, setIsStreaming] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -970,12 +1046,17 @@ export default function App() {
     }
   }, [activeSession.id]);
 
-  // Global keyboard shortcuts: Esc (abort stream) + Cmd/Ctrl+P (Quick Open)
+  // Global keyboard shortcuts: Esc (close lightbox / abort stream) + Cmd/Ctrl+P (Quick Open)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'p') {
         e.preventDefault();
         setShowQuickOpen((v) => !v);
+        return;
+      }
+      if (e.key === 'Escape' && previewImage) {
+        e.preventDefault();
+        setPreviewImage(null);
         return;
       }
       if (e.key === 'Escape' && isStreaming && !showQuickOpen) {
@@ -984,7 +1065,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [handleAbort, isStreaming, showQuickOpen]);
+  }, [handleAbort, isStreaming, previewImage, showQuickOpen]);
 
   const runAgentTurn = useCallback(
     async (
@@ -1154,6 +1235,18 @@ export default function App() {
             } else if (eventName === 'engine_trace') {
               const trace = payload as unknown as EngineTrace;
               updateAssistant((m) => ({ ...m, trace }));
+            } else if (eventName === 'image_attachment') {
+              const image = payload.image as ChatImageAttachment | undefined;
+              if (image && image.data && image.mimeType) {
+                updateAssistant((m) => {
+                  const existing = m.attachedImages ?? [];
+                  if (existing.some((item) => item.id === image.id)) return m;
+                  return {
+                    ...m,
+                    attachedImages: [...existing, image],
+                  };
+                });
+              }
             } else if (eventName === 'turn_done') {
               const usage = payload.usage as ChatMessage['usage'];
               updateAssistant((m) => ({ ...m, usage }));
@@ -1200,23 +1293,51 @@ export default function App() {
     [activeSession, isStreaming, runAgentTurn]
   );
 
+  const handleAddImages = useCallback(
+    async (filesInput: FileList | File[]) => {
+      const files = Array.from(filesInput).filter((f) => f.type.startsWith('image/'));
+      if (files.length === 0) return;
+      const remainingSlots = MAX_CHAT_IMAGES - attachedImages.length;
+      if (remainingSlots <= 0) {
+        setErrorBanner(`单条消息最多附带 ${MAX_CHAT_IMAGES} 张图片。`);
+        return;
+      }
+      const selected = files.slice(0, remainingSlots);
+      try {
+        const processed = await Promise.all(selected.map((f) => readImageAttachmentFromFile(f)));
+        setAttachedImages((prev) => [...prev, ...processed].slice(0, MAX_CHAT_IMAGES));
+        if (files.length > remainingSlots) {
+          setErrorBanner(`已添加前 ${remainingSlots} 张图片（单条消息上限 ${MAX_CHAT_IMAGES} 张）。`);
+        }
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : '读取图片失败');
+      }
+    },
+    [attachedImages.length]
+  );
+
   const handleSend = useCallback(
     async (overrideText?: string) => {
       if (isStreaming) return;
       const text = (overrideText ?? input).trim();
-      if (!text && attachedFiles.length === 0) return;
+      if (!text && attachedFiles.length === 0 && attachedImages.length === 0) return;
 
       const userMsg: ChatMessage = {
         id: `msg_${Date.now()}_user`,
         role: 'user',
-        content: text || '请查看我引用的文件。',
+        content:
+          text ||
+          (attachedImages.length > 0 ? '请查看我附带的图片。' : '请查看我引用的文件。'),
         attachedFiles: attachedFiles.length > 0 ? [...attachedFiles] : undefined,
+        attachedImages: attachedImages.length > 0 ? [...attachedImages] : undefined,
         timestamp: Date.now(),
       };
 
       const isFirst = activeSession.messages.length === 0;
       const nextTitle = isFirst
-        ? text.slice(0, 32) || attachedFiles[0] || '新会话'
+        ? text.slice(0, 32) ||
+          attachedFiles[0] ||
+          (attachedImages.length > 0 ? `图片分析 (${attachedImages.length})` : '新会话')
         : activeSession.title;
 
       const nextSession: SessionRecord = {
@@ -1228,29 +1349,39 @@ export default function App() {
 
       setInput('');
       setAttachedFiles([]);
+      setAttachedImages([]);
       setRightTab('chat');
       shouldAutoScrollRef.current = true;
       setIsNearBottom(true);
       setActiveSession(nextSession);
       await runAgentTurn(nextSession);
     },
-    [activeSession, attachedFiles, input, isStreaming, runAgentTurn]
+    [activeSession, attachedFiles, attachedImages, input, isStreaming, runAgentTurn]
   );
 
   const handleSteer = useCallback(async () => {
     const steerText = input.trim();
-    if (!steerText && attachedFiles.length === 0) return;
+    if (!steerText && attachedFiles.length === 0 && attachedImages.length === 0) return;
 
     const effectiveMode: ExecutionMode =
       modelSettings.executionMode ?? (modelSettings.engine === 'gemini' ? 'single' : 'decomposed');
 
     // Attempt true in-place RPC steer when running in pooled Pi RPC single-turn mode
-    if (isStreaming && modelSettings.engine === 'pi-rpc' && effectiveMode === 'single' && steerText) {
+    if (
+      isStreaming &&
+      modelSettings.engine === 'pi-rpc' &&
+      effectiveMode === 'single' &&
+      (steerText || attachedImages.length > 0)
+    ) {
       try {
         const res = await fetch('/api/agent/steer', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ sessionId: activeSession.id, message: steerText }),
+          body: JSON.stringify({
+            sessionId: activeSession.id,
+            message: steerText,
+            images: attachedImages.length > 0 ? attachedImages : undefined,
+          }),
         });
         if (res.ok) {
           const data = (await res.json()) as { steeredInPlace?: boolean };
@@ -1258,12 +1389,14 @@ export default function App() {
             const steerNote: ChatMessage = {
               id: `msg_${Date.now()}_steer_live`,
               role: 'user',
-              content: `[实时引导] ${steerText}`,
+              content: `[实时引导] ${steerText || '请查看附带截图并继续处理。'}`,
               attachedFiles: attachedFiles.length > 0 ? [...attachedFiles] : undefined,
+              attachedImages: attachedImages.length > 0 ? [...attachedImages] : undefined,
               timestamp: Date.now(),
             };
             setInput('');
             setAttachedFiles([]);
+            setAttachedImages([]);
             setActiveSession((prev) => {
               const msgs = [...prev.messages];
               const last = msgs[msgs.length - 1];
@@ -1282,17 +1415,21 @@ export default function App() {
       }
     }
 
+    const pendingFiles = [...attachedFiles];
+    const pendingImages = [...attachedImages];
     await handleAbort();
     setTimeout(() => {
       const userMsg: ChatMessage = {
         id: `msg_${Date.now()}_steer`,
         role: 'user',
-        content: steerText,
-        attachedFiles: attachedFiles.length > 0 ? [...attachedFiles] : undefined,
+        content: steerText || (pendingImages.length > 0 ? '请查看我附带的图片并继续处理。' : ''),
+        attachedFiles: pendingFiles.length > 0 ? pendingFiles : undefined,
+        attachedImages: pendingImages.length > 0 ? pendingImages : undefined,
         timestamp: Date.now(),
       };
       setInput('');
       setAttachedFiles([]);
+      setAttachedImages([]);
       setActiveSession((prev) => {
         const next: SessionRecord = {
           ...prev,
@@ -1306,6 +1443,7 @@ export default function App() {
   }, [
     activeSession.id,
     attachedFiles,
+    attachedImages,
     handleAbort,
     input,
     isStreaming,
@@ -1320,6 +1458,7 @@ export default function App() {
     }
     setActiveSession(createEmptySession(modelSettings));
     setAttachedFiles([]);
+    setAttachedImages([]);
     setErrorBanner(null);
     setShowChatLocator(false);
     setHighlightedMsgId(null);
@@ -1337,6 +1476,7 @@ export default function App() {
       if (res.ok) {
         const data = (await res.json()) as { session: SessionRecord };
         setActiveSession(data.session);
+        setAttachedImages([]);
         setErrorBanner(null);
         setShowChatLocator(false);
         setHighlightedMsgId(null);
@@ -2269,9 +2409,36 @@ export default function App() {
                             >
                             {msg.role === 'user' ? (
                               <div className="flex justify-end">
-                                <div className="max-w-[90%] rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3.5 py-2.5 text-sm text-slate-900 dark:text-slate-100 shadow-2xs">
+                                <div className="max-w-[90%] rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3.5 py-2.5 text-sm text-slate-900 dark:text-slate-100 shadow-2xs space-y-2">
+                                  {msg.attachedImages && msg.attachedImages.length > 0 && (
+                                    <div className="flex flex-wrap gap-2">
+                                      {msg.attachedImages.map((img) => (
+                                        <button
+                                          key={img.id}
+                                          type="button"
+                                          onClick={() =>
+                                            setPreviewImage({
+                                              src: `data:${img.mimeType};base64,${img.data}`,
+                                              name: img.name,
+                                              sizeBytes: img.sizeBytes,
+                                              width: img.width,
+                                              height: img.height,
+                                            })
+                                          }
+                                          title={`${img.name} · 点击查看大图`}
+                                          className="group relative rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 hover:border-slate-400 dark:hover:border-slate-500 transition-colors"
+                                        >
+                                          <img
+                                            src={`data:${img.mimeType};base64,${img.data}`}
+                                            alt={img.name}
+                                            className="max-h-40 max-w-[220px] object-contain block"
+                                          />
+                                        </button>
+                                      ))}
+                                    </div>
+                                  )}
                                   {msg.attachedFiles && msg.attachedFiles.length > 0 && (
-                                    <div className="flex flex-wrap gap-1.5 mb-2 pb-2 border-b border-slate-100 dark:border-slate-800">
+                                    <div className="flex flex-wrap gap-1.5 pb-2 border-b border-slate-100 dark:border-slate-800">
                                       {msg.attachedFiles.map((f) => (
                                         <button
                                           key={f}
@@ -2315,7 +2482,45 @@ export default function App() {
                                   </div>
                                 )}
 
-                                {msg.content && <MarkdownRenderer content={msg.content} />}
+                                {msg.attachedImages && msg.attachedImages.length > 0 && (
+                                  <div className="flex flex-wrap gap-2">
+                                    {msg.attachedImages.map((img) => (
+                                      <button
+                                        key={img.id}
+                                        type="button"
+                                        onClick={() =>
+                                          setPreviewImage({
+                                            src: `data:${img.mimeType};base64,${img.data}`,
+                                            name: img.name,
+                                            sizeBytes: img.sizeBytes,
+                                            width: img.width,
+                                            height: img.height,
+                                          })
+                                        }
+                                        title={`${img.name} · 点击查看大图`}
+                                        className="group relative rounded-lg overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 hover:border-slate-400 dark:hover:border-slate-600 transition-colors"
+                                      >
+                                        <img
+                                          src={`data:${img.mimeType};base64,${img.data}`}
+                                          alt={img.name}
+                                          className="max-h-64 max-w-full object-contain block"
+                                        />
+                                      </button>
+                                    ))}
+                                  </div>
+                                )}
+
+                                {msg.content && (
+                                  <MarkdownRenderer
+                                    content={msg.content}
+                                    onPreviewImage={(src, alt) =>
+                                      setPreviewImage({
+                                        src,
+                                        name: alt || '对话图片',
+                                      })
+                                    }
+                                  />
+                                )}
 
                                 {msg.checkpoint && msg.checkpoint.changedFiles.length > 0 && (
                                   <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 text-xs">
@@ -2455,6 +2660,20 @@ export default function App() {
                           setAttachedFiles((prev) => prev.filter((item) => item !== p))
                         }
                         onAttachFile={handleAttachFile}
+                        attachedImages={attachedImages}
+                        onAddImages={(files) => void handleAddImages(files)}
+                        onRemoveAttachedImage={(id) =>
+                          setAttachedImages((prev) => prev.filter((item) => item.id !== id))
+                        }
+                        onPreviewImage={(img) =>
+                          setPreviewImage({
+                            src: `data:${img.mimeType};base64,${img.data}`,
+                            name: img.name,
+                            sizeBytes: img.sizeBytes,
+                            width: img.width,
+                            height: img.height,
+                          })
+                        }
                         workspaceFiles={workspaceFiles}
                         isStreaming={isStreaming}
                         onSend={handleSend}
@@ -2525,6 +2744,61 @@ export default function App() {
         onClose={() => setShowDirPicker(false)}
         onSelectWorkspace={handleSelectWorkspace}
       />
+
+      {previewImage && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`预览图片 ${previewImage.name}`}
+          onClick={() => setPreviewImage(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-6"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="max-w-4xl max-h-[90vh] flex flex-col rounded-xl border border-slate-700 bg-slate-900 overflow-hidden shadow-2xl"
+          >
+            <div className="flex items-center justify-between gap-4 px-4 py-2.5 border-b border-slate-800 text-xs text-slate-200">
+              <div className="flex items-center gap-2 min-w-0 font-mono tabular-nums">
+                <span className="truncate font-sans font-medium text-white">
+                  {previewImage.name}
+                </span>
+                {typeof previewImage.sizeBytes === 'number' && (
+                  <>
+                    <span className="text-slate-400">·</span>
+                    <span className="text-slate-400">
+                      {Math.max(1, Math.round(previewImage.sizeBytes / 1024))} KB
+                    </span>
+                  </>
+                )}
+                {previewImage.width && previewImage.height && (
+                  <>
+                    <span className="text-slate-400">·</span>
+                    <span className="text-slate-400">
+                      {previewImage.width}×{previewImage.height}
+                    </span>
+                  </>
+                )}
+              </div>
+              <button
+                type="button"
+                aria-label="关闭图片预览"
+                onClick={() => setPreviewImage(null)}
+                className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 flex items-center justify-center overflow-auto bg-slate-950">
+              <img
+                src={previewImage.src}
+                alt={previewImage.name}
+                referrerPolicy="no-referrer"
+                className="max-w-full max-h-[76vh] object-contain rounded"
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

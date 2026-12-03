@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import type { PiPoolEntryInfo } from '../src/types/pi.ts';
+import type { ChatImageAttachment, PiPoolEntryInfo } from '../src/types/pi.ts';
 
 interface TurnHandler {
   onJsonEvent: (evt: Record<string, unknown>) => void;
@@ -152,19 +152,41 @@ export function acquirePooledPiProcess(opts: {
   return { entry, reused: false };
 }
 
-export function steerPiSession(sessionId: string, message: string): boolean {
+export function steerPiSession(
+  sessionId: string,
+  message: string,
+  images?: ChatImageAttachment[]
+): boolean {
   const entry = pool.get(sessionId);
   if (!entry || !entry.busy || entry.child.killed || entry.child.exitCode !== null) {
     return false;
   }
+  const piImages = Array.isArray(images)
+    ? images
+        .filter((img) => img && typeof img.data === 'string' && typeof img.mimeType === 'string' && img.mimeType.startsWith('image/'))
+        .map((img) => ({
+          type: 'image' as const,
+          data: img.data.replace(/^data:[^;]+;base64,/, ''),
+          mimeType: img.mimeType,
+        }))
+        .filter((img) => img.data.length > 0)
+    : [];
   try {
-    entry.child.stdin.write(
-      JSON.stringify({
-        id: `steer_${Date.now()}`,
-        type: 'steer',
-        message,
-      }) + '\n'
-    );
+    const payload =
+      piImages.length > 0
+        ? {
+            id: `steer_${Date.now()}`,
+            type: 'prompt',
+            streamingBehavior: 'steer',
+            message: message || '请查看我附带的截图并继续处理。',
+            images: piImages,
+          }
+        : {
+            id: `steer_${Date.now()}`,
+            type: 'steer',
+            message,
+          };
+    entry.child.stdin.write(JSON.stringify(payload) + '\n');
     entry.lastActiveAt = Date.now();
     return true;
   } catch {

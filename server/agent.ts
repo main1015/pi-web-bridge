@@ -11,6 +11,7 @@ import {
   type Part,
 } from '@google/genai';
 import type {
+  ChatImageAttachment,
   ChatMessage,
   DecomposedStep,
   DiffLine,
@@ -348,11 +349,49 @@ function buildCompactPiSystemPrompt(enabledTools: ToolName[], customInstruction?
   return lines.join('\n');
 }
 
+function sanitizeChatImages(images?: ChatImageAttachment[]): ChatImageAttachment[] {
+  if (!Array.isArray(images) || images.length === 0) return [];
+  const valid: ChatImageAttachment[] = [];
+  for (const img of images) {
+    if (!img || typeof img.data !== 'string' || typeof img.mimeType !== 'string') continue;
+    const mimeType = img.mimeType.trim().toLowerCase();
+    if (!mimeType.startsWith('image/')) continue;
+    const cleanBase64 = img.data.replace(/^data:[^;]+;base64,/, '').trim();
+    if (!cleanBase64) continue;
+    valid.push({
+      id: img.id || `img_${valid.length}`,
+      name: img.name || `image_${valid.length + 1}`,
+      mimeType,
+      data: cleanBase64,
+      sizeBytes: typeof img.sizeBytes === 'number' ? img.sizeBytes : Math.floor((cleanBase64.length * 3) / 4),
+      width: img.width,
+      height: img.height,
+    });
+    if (valid.length >= 6) break;
+  }
+  return valid;
+}
+
+function toPiRpcImages(
+  images?: ChatImageAttachment[]
+): Array<{ type: 'image'; data: string; mimeType: string }> {
+  return sanitizeChatImages(images).map((img) => ({
+    type: 'image' as const,
+    data: img.data,
+    mimeType: img.mimeType,
+  }));
+}
+
 function formatUserPromptWithFiles(
   msg: ChatMessage,
   options?: { hasReadTool?: boolean; maxAttachmentTokens?: number }
 ): string {
-  let text = msg.content;
+  const safeImages = sanitizeChatImages(msg.attachedImages);
+  let text = msg.content.trim()
+    ? msg.content
+    : safeImages.length > 0
+    ? '请查看我附带的图片并回答。'
+    : msg.content;
   const hasReadTool = options?.hasReadTool ?? false;
   const maxAttachmentTokens = options?.maxAttachmentTokens ?? 2400;
 
@@ -428,9 +467,21 @@ function buildInitialContents(messages: ChatMessage[], hasReadTool = true): Cont
   for (const msg of messages) {
     if (msg.role === 'system') continue;
     if (msg.role === 'user') {
+      const parts: Part[] = [];
+      for (const img of sanitizeChatImages(msg.attachedImages)) {
+        parts.push({
+          inlineData: {
+            mimeType: img.mimeType,
+            data: img.data,
+          },
+        });
+      }
+      parts.push({
+        text: formatUserPromptWithFiles(msg, { hasReadTool, maxAttachmentTokens: 4000 }),
+      });
       contents.push({
         role: 'user',
-        parts: [{ text: formatUserPromptWithFiles(msg, { hasReadTool, maxAttachmentTokens: 4000 }) }],
+        parts,
       });
     } else if (msg.role === 'assistant' && msg.content.trim()) {
       contents.push({ role: 'model', parts: [{ text: msg.content }] });
@@ -1002,9 +1053,13 @@ async function runGeminiAgentStream(params: AgentRunParams): Promise<void> {
   emit('done', { aborted: false });
 }
 
+type OpenAIContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string } };
+
 interface OpenAIMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
-  content: string | null;
+  content: string | OpenAIContentPart[] | null;
   tool_call_id?: string;
   tool_calls?: Array<{
     id: string;
@@ -1013,10 +1068,24 @@ interface OpenAIMessage {
   }>;
 }
 
+function estimateOpenAIMessageTokens(content: OpenAIMessage['content']): number {
+  if (!content) return 0;
+  if (typeof content === 'string') return estimateTokens(content);
+  let sum = 0;
+  for (const part of content) {
+    if (part.type === 'text') {
+      sum += estimateTokens(part.text);
+    } else {
+      sum += 256;
+    }
+  }
+  return sum;
+}
+
 function compactOpenAIMessages(messages: OpenAIMessage[], maxInputTokens: number): void {
   if (maxInputTokens <= 0) return;
   const estimateAll = () =>
-    messages.reduce((sum, m) => sum + estimateTokens(m.content || '') + 16, 0);
+    messages.reduce((sum, m) => sum + estimateOpenAIMessageTokens(m.content) + 16, 0);
 
   // Drop oldest non-system messages (keeping system at index 0 and latest user turn)
   while (messages.length > 3 && estimateAll() > maxInputTokens) {
@@ -1034,11 +1103,24 @@ function compactOpenAIMessages(messages: OpenAIMessage[], maxInputTokens: number
   if (estimateAll() > maxInputTokens) {
     for (let i = 1; i < messages.length - 1; i++) {
       const m = messages[i];
-      if (m.content && estimateTokens(m.content) > 450) {
+      if (typeof m.content === 'string' && estimateTokens(m.content) > 450) {
         m.content = truncateTextToTokens(
           m.content,
           350,
           '... [trimmed to fit context budget]'
+        );
+      } else if (Array.isArray(m.content)) {
+        m.content = m.content.map((part) =>
+          part.type === 'text' && estimateTokens(part.text) > 450
+            ? {
+                type: 'text',
+                text: truncateTextToTokens(
+                  part.text,
+                  350,
+                  '... [trimmed to fit context budget]'
+                ),
+              }
+            : part
         );
       }
     }
@@ -1091,10 +1173,26 @@ async function runOpenAICompatStream(params: AgentRunParams): Promise<void> {
 
   for (const m of messages) {
     if (m.role === 'user') {
-      chatMessages.push({
-        role: 'user',
-        content: formatUserPromptWithFiles(m, { hasReadTool, maxAttachmentTokens }),
-      });
+      const formattedText = formatUserPromptWithFiles(m, { hasReadTool, maxAttachmentTokens });
+      const imgs = sanitizeChatImages(m.attachedImages);
+      if (imgs.length > 0) {
+        const parts: OpenAIContentPart[] = [
+          { type: 'text', text: formattedText },
+          ...imgs.map((img) => ({
+            type: 'image_url' as const,
+            image_url: { url: `data:${img.mimeType};base64,${img.data}` },
+          })),
+        ];
+        chatMessages.push({
+          role: 'user',
+          content: parts,
+        });
+      } else {
+        chatMessages.push({
+          role: 'user',
+          content: formattedText,
+        });
+      }
     } else if (m.role === 'assistant' && m.content.trim()) {
       chatMessages.push({ role: 'assistant', content: m.content });
     }
@@ -1302,7 +1400,13 @@ interface PiRpcMessage {
   role?: string;
   stopReason?: string;
   errorMessage?: string;
-  content?: Array<{ type?: string; text?: string; thinking?: string }>;
+  content?: Array<{
+    type?: string;
+    text?: string;
+    thinking?: string;
+    data?: string;
+    mimeType?: string;
+  }>;
 }
 
 function buildPiPromptText(
@@ -1343,7 +1447,11 @@ function buildPiPromptText(
 
   const priorTurns = messages
     .slice(0, latestUserIdx)
-    .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.content.trim().length > 0);
+    .filter(
+      (m) =>
+        (m.role === 'user' || m.role === 'assistant') &&
+        (m.content.trim().length > 0 || (m.attachedImages?.length ?? 0) > 0)
+    );
 
   if (priorTurns.length === 0) {
     return latestPrompt;
@@ -1362,8 +1470,12 @@ function buildPiPromptText(
     const m = recentCandidates[i];
     const prefix = m.role === 'user' ? 'User' : 'Assistant';
     const perTurnCap = Math.max(180, Math.floor(remainingTokens * 0.55));
+    const imageNote =
+      m.attachedImages && m.attachedImages.length > 0
+        ? `[附带 ${m.attachedImages.length} 张图片] `
+        : '';
     const body = truncateTextToTokens(
-      m.content.trim(),
+      `${imageNote}${m.content.trim()}`,
       perTurnCap,
       '... [trimmed]'
     );
@@ -1526,12 +1638,20 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
   } = params;
 
   const effectiveCwd = cwdOverride || WORKSPACE_ROOT;
+  const latestUserMsg = (() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role === 'user') return messages[i];
+    }
+    return undefined;
+  })();
+  const latestPiImages = toPiRpcImages(latestUserMsg?.attachedImages);
+
   const fullPromptText = buildPiPromptText(messages, {
     enabledTools,
     contextBudget,
     slimMode: piSlimMode,
   });
-  if (!fullPromptText) {
+  if (!fullPromptText && latestPiImages.length === 0) {
     emit('done', { aborted: false });
     return;
   }
@@ -1568,19 +1688,14 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
   }
 
   const latestUserOnlyPrompt = (() => {
-    if (!reusedFromPool) return fullPromptText;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i].role === 'user') {
-        return buildPiPromptText([messages[i]], {
-          enabledTools,
-          contextBudget,
-          slimMode: piSlimMode,
-        });
-      }
-    }
-    return fullPromptText;
+    if (!reusedFromPool || !latestUserMsg) return fullPromptText;
+    return buildPiPromptText([latestUserMsg], {
+      enabledTools,
+      contextBudget,
+      slimMode: piSlimMode,
+    });
   })();
-  const promptToSend = latestUserOnlyPrompt || fullPromptText;
+  const promptToSend = latestUserOnlyPrompt || fullPromptText || '请查看我附带的图片并回答。';
 
   await new Promise<void>((resolve, reject) => {
     const child = pooledEntry
@@ -1762,6 +1877,28 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
                 emit('text_delta', { text: fullText });
               }
             }
+            for (const c of msg.content) {
+              if (
+                c.type === 'image' &&
+                typeof c.data === 'string' &&
+                typeof c.mimeType === 'string' &&
+                c.mimeType.startsWith('image/')
+              ) {
+                const cleanB64 = c.data.replace(/^data:[^;]+;base64,/, '');
+                if (cleanB64) {
+                  hasAssistantText = true;
+                  emit('image_attachment', {
+                    image: {
+                      id: `pi_img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                      name: `pi_output.${c.mimeType.split('/')[1] || 'png'}`,
+                      mimeType: c.mimeType,
+                      data: cleanB64,
+                      sizeBytes: Math.floor((cleanB64.length * 3) / 4),
+                    } satisfies ChatImageAttachment,
+                  });
+                }
+              }
+            }
           }
 
           if (msg.stopReason === 'error' || (typeof msg.errorMessage === 'string' && msg.errorMessage.trim())) {
@@ -1791,11 +1928,42 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
         rpcEvents = appendRpcEvent(rpcEvents, `tool_end(${name})`);
         emitTrace();
         let resultText = '';
-        const resObj = evt.result as { content?: Array<{ text?: string }> } | string | undefined;
+        const resObj = evt.result as
+          | {
+              content?: Array<{
+                type?: string;
+                text?: string;
+                data?: string;
+                mimeType?: string;
+              }>;
+            }
+          | string
+          | undefined;
         if (typeof resObj === 'string') {
           resultText = resObj;
         } else if (resObj && Array.isArray(resObj.content)) {
           resultText = resObj.content.map((c) => c.text ?? '').join('\n');
+          for (const c of resObj.content) {
+            if (
+              c.type === 'image' &&
+              typeof c.data === 'string' &&
+              typeof c.mimeType === 'string' &&
+              c.mimeType.startsWith('image/')
+            ) {
+              const cleanB64 = c.data.replace(/^data:[^;]+;base64,/, '');
+              if (cleanB64) {
+                emit('image_attachment', {
+                  image: {
+                    id: `pi_tool_img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                    name: `${name}_image.${c.mimeType.split('/')[1] || 'png'}`,
+                    mimeType: c.mimeType,
+                    data: cleanB64,
+                    sizeBytes: Math.floor((cleanB64.length * 3) / 4),
+                  } satisfies ChatImageAttachment,
+                });
+              }
+            }
+          }
         } else if (evt.result !== undefined) {
           resultText = JSON.stringify(evt.result, null, 2);
         }
@@ -1826,7 +1994,7 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
             reportError(fallbackErr);
           }
           console.log(
-            `[pi-rpc] done pid=${child.pid} pooled=${Boolean(pooledEntry)} model=${resolvedModel ?? (model || 'default')} text=${hasAssistantText} tools=${hasToolCalls} events=${rpcEvents.join(' -> ')}`
+            `[pi-rpc] done pid=${child.pid} pooled=${Boolean(pooledEntry)} model=${resolvedModel ?? (model || 'default')} images=${latestPiImages.length} text=${hasAssistantText} tools=${hasToolCalls} events=${rpcEvents.join(' -> ')}`
           );
           if (pooledEntry) {
             pooledEntry.turnsServed += 1;
@@ -1930,12 +2098,13 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
       });
     }
 
-    // Send prompt command over stdin JSONL
+    // Send prompt command over stdin JSONL (with optional Pi RPC image blocks)
     child.stdin.write(
       JSON.stringify({
         id: `prompt_${Date.now()}`,
         type: 'prompt',
         message: promptToSend,
+        ...(latestPiImages.length > 0 ? { images: latestPiImages } : {}),
       }) + '\n'
     );
   });
@@ -1969,6 +2138,7 @@ async function runIsolatedSubTurn(
   baseParams: AgentRunParams,
   opts: {
     prompt: string;
+    attachedImages?: ChatImageAttachment[];
     systemPrompt: string;
     tools: ToolName[];
     thinkingLevel: ThinkingOption;
@@ -2036,6 +2206,7 @@ async function runIsolatedSubTurn(
     id: `sub_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     role: 'user',
     content: opts.prompt,
+    attachedImages: opts.attachedImages?.length ? opts.attachedImages : undefined,
     timestamp: Date.now(),
   };
 
@@ -2495,8 +2666,9 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
   }
 
   const latestUserMsg = messages[latestUserIdx];
+  const latestImages = sanitizeChatImages(latestUserMsg.attachedImages);
   const rawLatestText = latestUserMsg.content.trim();
-  let userGoal = rawLatestText;
+  let userGoal = rawLatestText || (latestImages.length > 0 ? '请分析我附带的截图/图片。' : '');
   const explicitAttachedFiles = [...(latestUserMsg.attachedFiles ?? [])];
   const latestMentionedFiles = extractMentionedWorkspaceFiles(rawLatestText);
   const targetFiles = [...explicitAttachedFiles];
@@ -2563,11 +2735,11 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
     }
   }
 
-  // Fast-path trivial non-workspace chat directly
+  // Fast-path trivial non-workspace chat or pure image Q&A directly
   const isWorkspaceTask =
     dirCheckIntent ||
     targetFiles.length > 0 ||
-    userGoal.length > 48 ||
+    (latestImages.length === 0 && userGoal.length > 48) ||
     /(?:代码|文件|目录|项目|仓库|修改|重构|分析|审查|测试|报错|接口|服务|脚本|生成|创建|写入|怎么改|方案|bug|fix|test|web|api|refactor|review|generate|create|write)/i.test(
       userGoal
     );
@@ -2714,6 +2886,7 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
 
     const dirRes = await runIsolatedSubTurn(params, {
       prompt: dirPrompt,
+      attachedImages: latestImages,
       systemPrompt:
         'You are Pi IDE assistant. Answer directory/file location questions directly from verified filesystem checks and artifact ledger without hallucinating missing paths. Keep thinking ultra-brief (<=80 words).',
       tools: [],
@@ -2807,6 +2980,7 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
     const fuStart = Date.now();
     const fuRes = await runIsolatedSubTurn(params, {
       prompt: fuPrompt,
+      attachedImages: latestImages,
       systemPrompt:
         'You are Pi IDE assistant. Answer follow-up questions concisely using prior turn context without unnecessary file reads.',
       tools: [],
@@ -3005,6 +3179,7 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
 
     const cacheSynthRes = await runIsolatedSubTurn(params, {
       prompt: cacheSynthPrompt,
+      attachedImages: latestImages,
       systemPrompt:
         'You are Pi. Answer accurately from verified cached AST outlines and slice summaries. Keep internal thinking brief (<=160 words).',
       tools: [],
@@ -3099,6 +3274,7 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
 
   const planRes = await runIsolatedSubTurn(params, {
     prompt: plannerPrompt,
+    attachedImages: latestImages,
     systemPrompt:
       'You are a modern IDE code-navigation planner. Use the AST symbol spans [Lstart-Lend], project rules, and RAG hits to pick ONLY exact line ranges. Think for <=120 words and output compact JSON immediately.',
     tools: [],
@@ -3530,6 +3706,7 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
 
     const subRes = await runIsolatedSubTurn(params, {
       prompt: subPrompt,
+      attachedImages: task.kind === 'execute' ? latestImages : undefined,
       systemPrompt:
         task.kind === 'execute'
           ? isStructuredExecFallback
@@ -3754,6 +3931,7 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
 
   const synthRes = await runIsolatedSubTurn(params, {
     prompt: synthPrompt,
+    attachedImages: latestImages,
     systemPrompt:
       'You are Pi. Keep internal thinking concise (<=200 words) and synthesize the AST-guided line-slice findings into a clear, accurate, actionable final response for the user.',
     tools: [],

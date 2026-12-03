@@ -44,6 +44,7 @@ import {
   steerPiSession,
 } from './server/piPool.ts';
 import type {
+  ChatImageAttachment,
   ChatMessage,
   EngineMode,
   ExecutionMode,
@@ -131,7 +132,7 @@ if (cliArgs.workspace) {
 }
 
 const app = express();
-app.use(express.json({ limit: '4mb' }));
+app.use(express.json({ limit: '25mb' }));
 
 // Ensure workspace directory exists; only auto-seed demo files on default sandbox
 ensureWorkspaceSeeded('node-ts', false, Boolean(cliArgs.workspace));
@@ -227,6 +228,45 @@ app.get('/api/workspace/file', (req, res) => {
     res.json({ path: filePath, ...data });
   } catch (err) {
     res.status(404).json({ error: err instanceof Error ? err.message : 'File not found' });
+  }
+});
+
+const IMAGE_MIME_BY_EXT: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.svg': 'image/svg+xml',
+};
+
+app.get('/api/workspace/raw', (req, res) => {
+  try {
+    const filePath = String(req.query.path ?? '').trim();
+    if (!filePath) {
+      res.status(400).json({ error: 'path is required' });
+      return;
+    }
+    const cleanPath = filePath.replace(/^\.\/+/, '');
+    const fullPath = resolveSafePath(cleanPath);
+    if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
+      res.status(404).json({ error: 'Image not found' });
+      return;
+    }
+    const ext = path.extname(fullPath).toLowerCase();
+    const mimeType = IMAGE_MIME_BY_EXT[ext];
+    if (!mimeType) {
+      res.status(415).json({ error: 'Unsupported image format' });
+      return;
+    }
+    res.setHeader('Content-Type', mimeType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (ext === '.svg') {
+      res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox");
+    }
+    res.sendFile(fullPath);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to load image' });
   }
 });
 
@@ -550,12 +590,21 @@ app.post('/api/storage/clear', (req, res) => {
 });
 
 app.post('/api/agent/steer', (req, res) => {
-  const { sessionId, message } = req.body as { sessionId?: string; message?: string };
-  if (!sessionId || !message?.trim()) {
-    res.status(400).json({ error: 'sessionId and message are required' });
+  const { sessionId, message, images } = req.body as {
+    sessionId?: string;
+    message?: string;
+    images?: ChatImageAttachment[];
+  };
+  const hasImages = Array.isArray(images) && images.length > 0;
+  if (!sessionId || (!message?.trim() && !hasImages)) {
+    res.status(400).json({ error: 'sessionId and message or images are required' });
     return;
   }
-  const steeredInPlace = steerPiSession(sessionId, message.trim());
+  const steeredInPlace = steerPiSession(
+    sessionId,
+    message?.trim() || '请查看我附带的截图并继续处理。',
+    images
+  );
   res.json({ ok: true, steeredInPlace });
 });
 

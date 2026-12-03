@@ -7,13 +7,20 @@ import {
   Database,
   FileCode2,
   GitBranch,
+  ImagePlus,
   RefreshCw,
   Shield,
   Slash,
   Square,
   X,
 } from 'lucide-react';
-import type { EngineMode, ExecutionMode, ThinkingOption, ToolName } from '../types/pi';
+import type {
+  ChatImageAttachment,
+  EngineMode,
+  ExecutionMode,
+  ThinkingOption,
+  ToolName,
+} from '../types/pi';
 
 interface SlashCommandItem {
   command: string;
@@ -37,6 +44,10 @@ interface PromptComposerProps {
   attachedFiles: string[];
   onRemoveAttachedFile: (path: string) => void;
   onAttachFile: (path: string) => void;
+  attachedImages: ChatImageAttachment[];
+  onAddImages: (files: FileList | File[]) => void;
+  onRemoveAttachedImage: (id: string) => void;
+  onPreviewImage?: (img: ChatImageAttachment) => void;
   workspaceFiles: string[];
   isStreaming: boolean;
   onSend: (overrideText?: string) => void;
@@ -62,6 +73,10 @@ export function PromptComposer({
   attachedFiles,
   onRemoveAttachedFile,
   onAttachFile,
+  attachedImages,
+  onAddImages,
+  onRemoveAttachedImage,
+  onPreviewImage,
   workspaceFiles,
   isStreaming,
   onSend,
@@ -81,7 +96,9 @@ export function PromptComposer({
   onOpenToolsTab,
 }: PromptComposerProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const imageInputRef = useRef<HTMLInputElement>(null);
   const [selectedMenuIdx, setSelectedMenuIdx] = useState(0);
+  const [isDraggingImage, setIsDraggingImage] = useState(false);
 
   const showSlashMenu = input.startsWith('/') && !input.includes(' ') && !input.includes('\n');
   const filteredCommands = showSlashMenu
@@ -144,12 +161,51 @@ export function PromptComposer({
 
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      if (!input.trim() && attachedFiles.length === 0) return;
+      if (!input.trim() && attachedFiles.length === 0 && attachedImages.length === 0) return;
       if (isStreaming) {
         onSteer();
       } else {
         onSend();
       }
+    }
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = Array.from(e.clipboardData?.items ?? []);
+    const imageFiles: File[] = [];
+    for (const item of items) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const file = item.getAsFile();
+        if (file) imageFiles.push(file);
+      }
+    }
+    if (imageFiles.length > 0) {
+      e.preventDefault();
+      onAddImages(imageFiles);
+    }
+  };
+
+  const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (Array.from(e.dataTransfer?.types ?? []).includes('Files')) {
+      e.preventDefault();
+      setIsDraggingImage(true);
+    }
+  };
+
+  const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      setIsDraggingImage(false);
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    setIsDraggingImage(false);
+    const files = Array.from(e.dataTransfer?.files ?? []).filter((f) =>
+      f.type.startsWith('image/')
+    );
+    if (files.length > 0) {
+      e.preventDefault();
+      onAddImages(files);
     }
   };
 
@@ -212,26 +268,94 @@ export function PromptComposer({
         </div>
       )}
 
-      <div className="border border-slate-200 dark:border-slate-800 rounded-xl bg-white dark:bg-slate-900 shadow-xs focus-within:border-slate-400 dark:focus-within:border-slate-600 transition-colors">
-        {attachedFiles.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5 px-3 pt-2.5">
-            {attachedFiles.map((filePath) => (
-              <span
-                key={filePath}
-                className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-mono text-slate-700 dark:text-slate-200"
-              >
-                <FileCode2 className="w-3 h-3 text-slate-400" />
-                <span>{filePath}</span>
-                <button
-                  type="button"
-                  aria-label={`移除 ${filePath}`}
-                  onClick={() => onRemoveAttachedFile(filePath)}
-                  className="text-slate-400 hover:text-slate-700 dark:hover:text-white"
-                >
-                  <X className="w-3 h-3" />
-                </button>
-              </span>
-            ))}
+      <div
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+        className={`border rounded-xl bg-white dark:bg-slate-900 shadow-xs transition-colors ${
+          isDraggingImage
+            ? 'border-slate-500 dark:border-slate-400 ring-2 ring-slate-400/25'
+            : 'border-slate-200 dark:border-slate-800 focus-within:border-slate-400 dark:focus-within:border-slate-600'
+        }`}
+      >
+        <input
+          ref={imageInputRef}
+          type="file"
+          accept="image/png,image/jpeg,image/webp,image/gif"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            if (e.target.files && e.target.files.length > 0) {
+              onAddImages(e.target.files);
+            }
+            e.target.value = '';
+          }}
+        />
+
+        {(attachedFiles.length > 0 || attachedImages.length > 0) && (
+          <div className="px-3 pt-2.5 space-y-2">
+            {attachedImages.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                {attachedImages.map((img) => (
+                  <div
+                    key={img.id}
+                    className="group relative flex items-center gap-2 pr-6 pl-1.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 max-w-[200px]"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onPreviewImage?.(img)}
+                      title="点击查看大图"
+                      className="w-10 h-10 rounded-md overflow-hidden border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-900 shrink-0"
+                    >
+                      <img
+                        src={`data:${img.mimeType};base64,${img.data}`}
+                        alt={img.name}
+                        className="w-full h-full object-cover"
+                      />
+                    </button>
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-slate-800 dark:text-slate-100 truncate">
+                        {img.name}
+                      </div>
+                      <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                        {Math.max(1, Math.round(img.sizeBytes / 1024))} KB
+                        {img.width && img.height ? ` · ${img.width}×${img.height}` : ''}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      aria-label={`移除图片 ${img.name}`}
+                      onClick={() => onRemoveAttachedImage(img.id)}
+                      className="absolute top-1 right-1 p-0.5 rounded text-slate-400 hover:text-slate-800 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-slate-700"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {attachedFiles.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {attachedFiles.map((filePath) => (
+                  <span
+                    key={filePath}
+                    className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-mono text-slate-700 dark:text-slate-200"
+                  >
+                    <FileCode2 className="w-3 h-3 text-slate-400" />
+                    <span>{filePath}</span>
+                    <button
+                      type="button"
+                      aria-label={`移除 ${filePath}`}
+                      onClick={() => onRemoveAttachedFile(filePath)}
+                      className="text-slate-400 hover:text-slate-700 dark:hover:text-white"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
@@ -241,16 +365,26 @@ export function PromptComposer({
           value={input}
           onChange={(e) => onChangeInput(e.target.value)}
           onKeyDown={handleKeyDown}
+          onPaste={handlePaste}
           placeholder={
             isStreaming
-              ? 'Agent 正在执行中... 输入新指令按 Enter 可立即插话引导 (Steer)'
-              : '向 Pi 描述你的开发任务，输入 / 查看快捷命令，输入 @ 引用文件...'
+              ? 'Agent 正在执行中... 输入新指令或粘贴截图按 Enter 可立即插话引导 (Steer)'
+              : '向 Pi 描述开发任务，/ 命令、@ 引用文件，或粘贴/拖拽/上传图片...'
           }
           className="w-full px-3.5 pt-3 pb-2 bg-transparent text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 resize-none focus:outline-none leading-relaxed"
         />
 
         <div className="flex flex-wrap items-center justify-between gap-2 px-3 pb-2.5 pt-1 border-t border-slate-100 dark:border-slate-800/80">
           <div className="flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={() => imageInputRef.current?.click()}
+              title="上传图片或直接在输入框粘贴截图 (最多 6 张)"
+              className="inline-flex items-center gap-1.5 text-xs px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+            >
+              <ImagePlus className="w-3.5 h-3.5 text-slate-500" />
+              <span>图片{attachedImages.length > 0 ? ` (${attachedImages.length})` : ''}</span>
+            </button>
             <button
               type="button"
               onClick={onOpenModelTab}
@@ -343,7 +477,7 @@ export function PromptComposer({
             {isStreaming ? (
               <button
                 type="button"
-                disabled={!input.trim() && attachedFiles.length === 0}
+                disabled={!input.trim() && attachedFiles.length === 0 && attachedImages.length === 0}
                 onClick={onSteer}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-amber-600 text-white hover:bg-amber-700 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
               >
@@ -353,7 +487,7 @@ export function PromptComposer({
             ) : (
               <button
                 type="button"
-                disabled={!input.trim() && attachedFiles.length === 0}
+                disabled={!input.trim() && attachedFiles.length === 0 && attachedImages.length === 0}
                 onClick={() => onSend()}
                 className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-950 hover:bg-slate-800 dark:hover:bg-white disabled:opacity-35 transition-colors whitespace-nowrap shrink-0"
               >

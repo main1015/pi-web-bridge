@@ -1,10 +1,71 @@
 import { useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { Check, Copy } from 'lucide-react';
+import { Check, Copy, ImageOff } from 'lucide-react';
 
 interface MarkdownRendererProps {
   content: string;
+  onPreviewImage?: (src: string, alt?: string) => void;
+}
+
+function resolveMarkdownImageSrc(rawSrc?: string): string {
+  const src = (rawSrc ?? '').trim();
+  if (!src) return '';
+  if (
+    src.startsWith('data:image/') ||
+    src.startsWith('http://') ||
+    src.startsWith('https://') ||
+    src.startsWith('/api/workspace/raw') ||
+    src.startsWith('/assets/')
+  ) {
+    return src;
+  }
+  const cleanRel = src.replace(/^\.\/+/, '');
+  return `/api/workspace/raw?path=${encodeURIComponent(cleanRel)}`;
+}
+
+function MarkdownImage({
+  src,
+  alt,
+  onPreviewImage,
+}: {
+  src?: string;
+  alt?: string;
+  onPreviewImage?: (resolvedSrc: string, alt?: string) => void;
+}) {
+  const [failed, setFailed] = useState(false);
+  const resolved = resolveMarkdownImageSrc(src);
+
+  if (!resolved || failed) {
+    return (
+      <span className="inline-flex items-center gap-2 px-3 py-2 my-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-100/80 dark:bg-slate-900/70 text-xs text-slate-500 dark:text-slate-400">
+        <ImageOff className="w-3.5 h-3.5 shrink-0" />
+        <span className="font-mono truncate">{alt || src || '图片无法加载'}</span>
+      </span>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={() => onPreviewImage?.(resolved, alt)}
+      title={alt ? `${alt} · 点击放大查看` : '点击放大查看'}
+      className="block my-2.5 rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 hover:border-slate-400 dark:hover:border-slate-600 transition-colors text-left"
+    >
+      <img
+        src={resolved}
+        alt={alt || '对话图片'}
+        referrerPolicy="no-referrer"
+        onError={() => setFailed(true)}
+        className="max-h-80 max-w-full object-contain block"
+      />
+      {alt && (
+        <span className="block px-2.5 py-1 border-t border-slate-200 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400 truncate">
+          {alt}
+        </span>
+      )}
+    </button>
+  );
 }
 
 function CodeBlock({
@@ -49,11 +110,16 @@ function CodeBlock({
   );
 }
 
-export function MarkdownRenderer({ content }: MarkdownRendererProps) {
+export function MarkdownRenderer({ content, onPreviewImage }: MarkdownRendererProps) {
   return (
     <div className="text-[15px] leading-relaxed text-slate-800 dark:text-slate-200 space-y-3 break-words">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
+        urlTransform={(url) => {
+          if (url.startsWith('data:image/')) return url;
+          if (/^(https?:|\/|\.)/i.test(url)) return url;
+          return url;
+        }}
         components={{
           h1: ({ children }) => (
             <h1 className="text-lg font-semibold text-slate-900 dark:text-slate-50 mt-4 mb-2">
@@ -83,6 +149,9 @@ export function MarkdownRenderer({ content }: MarkdownRendererProps) {
             >
               {children}
             </a>
+          ),
+          img: ({ src, alt }) => (
+            <MarkdownImage src={src} alt={alt} onPreviewImage={onPreviewImage} />
           ),
           blockquote: ({ children }) => (
             <blockquote className="px-3.5 py-2 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900/60 text-slate-700 dark:text-slate-300">
