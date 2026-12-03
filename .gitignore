@@ -6,3 +6,12 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# AI Studio & local runtime / cache artifacts
+.aistudio/
+.pi-knowledge/
+.pi-cache/
+.pi-storage-settings.json
+pi-sessions.json
+pi-workspace/
+public/assets/aistudio/
