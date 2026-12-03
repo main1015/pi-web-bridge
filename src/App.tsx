@@ -2,6 +2,7 @@ import { Suspense, lazy, useCallback, useEffect, useRef, useState, type CSSPrope
 import {
   AlertCircle,
   AlertTriangle,
+  ArrowDown,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -12,6 +13,7 @@ import {
   GitBranch,
   GitCompareArrows,
   Loader2,
+  LocateFixed,
   MessageSquare,
   Moon,
   PanelLeft,
@@ -23,6 +25,7 @@ import {
   Sun,
   Terminal,
 } from 'lucide-react';
+import { ChatLocator } from './components/ChatLocator';
 import { DirectoryPickerModal } from './components/DirectoryPickerModal';
 import { InspectorPanel, type InspectorTab } from './components/InspectorPanel';
 import { MarkdownRenderer } from './components/MarkdownRenderer';
@@ -566,10 +569,21 @@ export default function App() {
   const activeRunIdRef = useRef<string | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const chatScrollRef = useRef<HTMLDivElement>(null);
+  const messageNodeRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const shouldAutoScrollRef = useRef(true);
+  const highlightTimerRef = useRef<number | null>(null);
+
+  const [isNearBottom, setIsNearBottom] = useState(true);
+  const [showChatLocator, setShowChatLocator] = useState(false);
+  const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
 
   useEffect(() => {
     return () => {
       shellEventSourceRef.current?.close();
+      if (highlightTimerRef.current) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
     };
   }, []);
 
@@ -754,9 +768,61 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const checkChatScrollPosition = useCallback(() => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    const distanceToBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distanceToBottom < 72;
+    shouldAutoScrollRef.current = nearBottom;
+    setIsNearBottom(nearBottom);
+  }, []);
+
+  const scrollToBottom = useCallback((behavior: ScrollBehavior = 'smooth') => {
+    shouldAutoScrollRef.current = true;
+    setIsNearBottom(true);
+    const el = chatScrollRef.current;
+    if (el) {
+      el.scrollTo({ top: el.scrollHeight, behavior });
+    } else {
+      messagesEndRef.current?.scrollIntoView({ behavior });
+    }
+  }, []);
+
+  const scrollToTop = useCallback(() => {
+    shouldAutoScrollRef.current = false;
+    setIsNearBottom(false);
+    chatScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const jumpToMessage = useCallback((messageId: string) => {
+    const target = messageNodeRefs.current.get(messageId);
+    if (!target) return;
+    shouldAutoScrollRef.current = false;
+    target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    setHighlightedMsgId(messageId);
+    if (highlightTimerRef.current) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedMsgId((curr) => (curr === messageId ? null : curr));
+    }, 1800);
+    setTimeout(() => {
+      checkChatScrollPosition();
+    }, 350);
+  }, [checkChatScrollPosition]);
+
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [activeSession.messages]);
+    if (rightTab !== 'chat') return;
+    if (shouldAutoScrollRef.current) {
+      const el = chatScrollRef.current;
+      if (el) {
+        el.scrollTo({ top: el.scrollHeight, behavior: isStreaming ? 'auto' : 'smooth' });
+      }
+      setIsNearBottom(true);
+    } else {
+      checkChatScrollPosition();
+    }
+  }, [activeSession.messages, checkChatScrollPosition, isStreaming, rightTab]);
 
   const persistSession = useCallback(
     async (session: SessionRecord) => {
@@ -1023,6 +1089,8 @@ export default function App() {
       setInput('');
       setAttachedFiles([]);
       setRightTab('chat');
+      shouldAutoScrollRef.current = true;
+      setIsNearBottom(true);
       setActiveSession(nextSession);
       await runAgentTurn(nextSession);
     },
@@ -1113,6 +1181,10 @@ export default function App() {
     setActiveSession(createEmptySession(modelSettings));
     setAttachedFiles([]);
     setErrorBanner(null);
+    setShowChatLocator(false);
+    setHighlightedMsgId(null);
+    shouldAutoScrollRef.current = true;
+    setIsNearBottom(true);
     setRightTab('chat');
   }, [handleAbort, isStreaming, modelSettings]);
 
@@ -1126,6 +1198,10 @@ export default function App() {
         const data = (await res.json()) as { session: SessionRecord };
         setActiveSession(data.session);
         setErrorBanner(null);
+        setShowChatLocator(false);
+        setHighlightedMsgId(null);
+        shouldAutoScrollRef.current = true;
+        setIsNearBottom(true);
         setRightTab('chat');
       }
     },
@@ -1928,12 +2004,27 @@ export default function App() {
                   </button>
                 </div>
 
-                <div className="flex items-center gap-2 min-w-0">
+                <div className="flex items-center gap-1.5 min-w-0">
                   {isStreaming && (
-                    <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400 font-medium whitespace-nowrap">
+                    <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400 font-medium whitespace-nowrap mr-1">
                       <Loader2 className="w-3 h-3 animate-spin" />
                       <span>执行中</span>
                     </span>
+                  )}
+                  {rightTab === 'chat' && activeSession.messages.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowChatLocator((v) => !v)}
+                      title="会话定位与关键词检索"
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium transition-colors whitespace-nowrap ${
+                        showChatLocator
+                          ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-950'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-950 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      <LocateFixed className="w-3 h-3" />
+                      <span>定位</span>
+                    </button>
                   )}
                   <button
                     type="button"
@@ -1950,42 +2041,71 @@ export default function App() {
 
               {rightTab === 'chat' ? (
                 <>
-                  <div className="flex-1 overflow-y-auto px-4 py-5">
-                    <div className={layoutMode === 'chat' ? 'max-w-3xl mx-auto space-y-5' : 'space-y-5'}>
-                      {activeSession.messages.length === 0 ? (
-                        <div className="py-6">
-                          <h1 className="font-display text-xl sm:text-2xl font-semibold tracking-tight text-slate-950 dark:text-white text-balance">
-                            Pi Web IDE Agent
-                          </h1>
-                          <p className="mt-2 text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-                            已接入 Monaco 多标签编辑、SSE 流式终端、长驻{' '}
-                            <span className="font-mono text-slate-800 dark:text-slate-200">
-                              pi --mode rpc
-                            </span>{' '}
-                            会话池与自动变更检查点回滚。
-                          </p>
+                  <ChatLocator
+                    open={showChatLocator}
+                    messages={activeSession.messages}
+                    activeTargetId={highlightedMsgId}
+                    onClose={() => setShowChatLocator(false)}
+                    onJumpToMessage={jumpToMessage}
+                    onJumpToTop={scrollToTop}
+                    onJumpToBottom={() => scrollToBottom('smooth')}
+                  />
 
-                          <div className="mt-5 grid grid-cols-1 gap-2.5">
-                            {STARTER_PROMPTS.map((item) => (
-                              <button
-                                key={item.title}
-                                type="button"
-                                onClick={() => void handleSend(item.prompt)}
-                                className="p-3 text-left rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 hover:border-slate-400 dark:hover:border-slate-600 transition-colors"
-                              >
-                                <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                                  {item.title}
-                                </div>
-                                <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 leading-relaxed line-clamp-2">
-                                  {item.prompt}
-                                </div>
-                              </button>
-                            ))}
+                  <div className="relative flex-1 flex flex-col min-h-0">
+                    <div
+                      ref={chatScrollRef}
+                      onScroll={checkChatScrollPosition}
+                      className="flex-1 overflow-y-auto px-4 py-5"
+                    >
+                      <div className={layoutMode === 'chat' ? 'max-w-3xl mx-auto space-y-5' : 'space-y-5'}>
+                        {activeSession.messages.length === 0 ? (
+                          <div className="py-6">
+                            <h1 className="font-display text-xl sm:text-2xl font-semibold tracking-tight text-slate-950 dark:text-white text-balance">
+                              Pi Web IDE Agent
+                            </h1>
+                            <p className="mt-2 text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+                              已接入 Monaco 多标签编辑、SSE 流式终端、长驻{' '}
+                              <span className="font-mono text-slate-800 dark:text-slate-200">
+                                pi --mode rpc
+                              </span>{' '}
+                              会话池与自动变更检查点回滚。
+                            </p>
+
+                            <div className="mt-5 grid grid-cols-1 gap-2.5">
+                              {STARTER_PROMPTS.map((item) => (
+                                <button
+                                  key={item.title}
+                                  type="button"
+                                  onClick={() => void handleSend(item.prompt)}
+                                  className="p-3 text-left rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 hover:border-slate-400 dark:hover:border-slate-600 transition-colors"
+                                >
+                                  <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                                    {item.title}
+                                  </div>
+                                  <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 leading-relaxed line-clamp-2">
+                                    {item.prompt}
+                                  </div>
+                                </button>
+                              ))}
+                            </div>
                           </div>
-                        </div>
-                      ) : (
-                        activeSession.messages.map((msg) => (
-                          <div key={msg.id} className="space-y-2.5">
+                        ) : (
+                          activeSession.messages.map((msg) => (
+                            <div
+                              key={msg.id}
+                              ref={(el) => {
+                                if (el) {
+                                  messageNodeRefs.current.set(msg.id, el);
+                                } else {
+                                  messageNodeRefs.current.delete(msg.id);
+                                }
+                              }}
+                              className={`space-y-2.5 scroll-mt-3 transition-shadow duration-300 ${
+                                highlightedMsgId === msg.id
+                                  ? 'ring-2 ring-slate-400/70 dark:ring-slate-500/70 rounded-xl p-2 -mx-2 bg-white/70 dark:bg-slate-900/50'
+                                  : ''
+                              }`}
+                            >
                             {msg.role === 'user' ? (
                               <div className="flex justify-end">
                                 <div className="max-w-[90%] rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3.5 py-2.5 text-sm text-slate-900 dark:text-slate-100 shadow-2xs">
@@ -2133,6 +2253,20 @@ export default function App() {
                       <div ref={messagesEndRef} />
                     </div>
                   </div>
+
+                  {!isNearBottom && activeSession.messages.length > 0 && (
+                    <div className="pointer-events-none absolute bottom-3 left-0 right-0 flex justify-center z-10">
+                      <button
+                        type="button"
+                        onClick={() => scrollToBottom('smooth')}
+                        className="pointer-events-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-slate-300 dark:border-slate-700 bg-white/95 dark:bg-slate-900/95 text-xs font-medium text-slate-800 dark:text-slate-100 shadow-md hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                      >
+                        <ArrowDown className="w-3.5 h-3.5" />
+                        <span>{isStreaming ? '回到底部 · 实时输出中' : '回到底部'}</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
 
                   <div className="shrink-0 px-4 pb-3.5 pt-2 bg-gradient-to-t from-slate-50 via-slate-50 dark:from-slate-950 dark:via-slate-950 to-transparent">
                     <div className={layoutMode === 'chat' ? 'max-w-3xl mx-auto' : ''}>
