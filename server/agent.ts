@@ -54,7 +54,7 @@ import {
   recordTurnArtifact,
   upsertCachedSliceSummary,
 } from './knowledgeStore.ts';
-import { abortPiSession, acquirePooledPiProcess } from './piPool.ts';
+import { abortPiSession, acquirePooledPiProcess, destroyPiSession } from './piPool.ts';
 import { createCheckpoint, finalizeCheckpoint } from './checkpoints.ts';
 
 function getAiClient(): GoogleGenAI {
@@ -490,6 +490,40 @@ function buildInitialContents(messages: ChatMessage[], hasReadTool = true): Cont
   return contents;
 }
 
+function stableToolSignature(name: string, args: Record<string, unknown>): string {
+  const sortVal = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.map(sortVal);
+    if (v && typeof v === 'object') {
+      const out: Record<string, unknown> = {};
+      for (const k of Object.keys(v as Record<string, unknown>).sort()) {
+        out[k] = sortVal((v as Record<string, unknown>)[k]);
+      }
+      return out;
+    }
+    return v;
+  };
+  return `${name}\u0000${JSON.stringify(sortVal(args))}`;
+}
+
+function detectPkillSelfKillHint(
+  toolName: string,
+  args: Record<string, unknown>,
+  output: string,
+  isError: boolean
+): string | null {
+  if (toolName !== 'bash') return null;
+  const command = String(args.command ?? '');
+  if (!/\bpkill\b[^\n;|&]*-f\b/.test(command)) return null;
+  const hit143 =
+    isError && /(?:exited with code 143|exit code:\s*143|\b143\b)/i.test(output);
+  const empty143 = isError && !output.trim();
+  if (!hit143 && !empty143) return null;
+  return (
+    '[诊断提示：pkill -f 会匹配完整命令行，导致正在执行的 sh -c 父进程因命令行包含该模式而被自身发送 SIGTERM（退出码 143）直接杀掉。' +
+    '请勿原样重试！请改用字符类技巧避开自身命令行（例如 pkill -f "[p]ython.*demo/web/app.py"），或用 lsof -ti :端口 / pgrep -f 排除 $$ 后再 kill。]'
+  );
+}
+
 async function executeTool(
   name: ToolName,
   args: Record<string, unknown>,
@@ -578,8 +612,10 @@ async function executeTool(
         if (res.stdout) parts.push(res.stdout);
         if (res.stderr) parts.push(`[stderr]\n${res.stderr}`);
         parts.push(`[exit code: ${res.exitCode ?? 'null'} · ${res.durationMs}ms]`);
+        const rawOut = parts.join('\n\n');
+        const pkillHint = detectPkillSelfKillHint('bash', args, rawOut, res.exitCode !== 0);
         return {
-          output: parts.join('\n\n'),
+          output: pkillHint ? `${rawOut}\n\n${pkillHint}` : rawOut,
           status: res.exitCode === 0 ? 'done' : 'error',
           mutated: true,
         };
@@ -889,6 +925,8 @@ async function runGeminiAgentStream(params: AgentRunParams): Promise<void> {
   let totalInputTokens = 0;
   let totalOutputTokens = 0;
   const clampedSteps = Math.min(Math.max(1, maxSteps), 30);
+  let lastFailSig = '';
+  let consecutiveSameFailCount = 0;
 
   for (let step = 0; step < clampedSteps; step++) {
     if (signal.aborted) {
@@ -1022,12 +1060,30 @@ async function runGeminiAgentStream(params: AgentRunParams): Promise<void> {
         durationMs: Date.now() - startTime,
       });
 
+      let modelOutput = toolRes.output;
+      if (toolRes.status === 'error') {
+        const sig = stableToolSignature(call.name, call.args);
+        if (sig === lastFailSig) {
+          consecutiveSameFailCount += 1;
+        } else {
+          lastFailSig = sig;
+          consecutiveSameFailCount = 1;
+        }
+        if (consecutiveSameFailCount === 2) {
+          modelOutput +=
+            '\n\n[LOOP WARNING: You already ran this exact tool with identical arguments and it failed twice. Do NOT repeat the exact same call; change approach or explain the failure.]';
+        }
+      } else {
+        lastFailSig = '';
+        consecutiveSameFailCount = 0;
+      }
+
       functionResponseParts.push({
         functionResponse: {
           id: call.id,
           name: call.name,
           response: {
-            output: toolRes.output,
+            output: modelOutput,
             status: toolRes.status,
           },
         },
@@ -1036,6 +1092,20 @@ async function runGeminiAgentStream(params: AgentRunParams): Promise<void> {
 
     if (anyWorkspaceMutated) {
       emit('workspace_changed', {});
+    }
+
+    if (consecutiveSameFailCount >= 3) {
+      const msg =
+        '\n\n⚠️ 已自动熔断重复失败循环：连续 3 次调用完全相同的工具与参数均执行失败，已停止重试以避免死循环。请检查上方失败命令输出并调整策略。';
+      emit('text_delta', { text: msg });
+      emit('turn_done', {
+        usage: {
+          inputTokens: totalInputTokens,
+          outputTokens: totalOutputTokens,
+        },
+      });
+      emit('done', { aborted: false });
+      return;
     }
 
     contents.push({
@@ -1211,6 +1281,8 @@ async function runOpenAICompatStream(params: AgentRunParams): Promise<void> {
   const clampedSteps = Math.min(Math.max(1, maxSteps), 30);
   let totalInputTokens = 0;
   let totalOutputTokens = 0;
+  let lastFailSig = '';
+  let consecutiveSameFailCount = 0;
 
   for (let step = 0; step < clampedSteps; step++) {
     if (signal.aborted) {
@@ -1372,11 +1444,28 @@ async function runOpenAICompatStream(params: AgentRunParams): Promise<void> {
         durationMs: Date.now() - startTime,
       });
 
-      const modelToolOutput = truncateTextToTokens(
+      let modelToolOutput = truncateTextToTokens(
         toolRes.output,
         maxToolOutputTokens,
         '... [output truncated to fit context budget; request smaller offset/limit if needed]'
       );
+
+      if (toolRes.status === 'error') {
+        const sig = stableToolSignature(toolName, parsedArgs);
+        if (sig === lastFailSig) {
+          consecutiveSameFailCount += 1;
+        } else {
+          lastFailSig = sig;
+          consecutiveSameFailCount = 1;
+        }
+        if (consecutiveSameFailCount === 2) {
+          modelToolOutput +=
+            '\n\n[LOOP WARNING: Identical failing tool call repeated twice. Change command/arguments or explain the failure instead of retrying identically.]';
+        }
+      } else {
+        lastFailSig = '';
+        consecutiveSameFailCount = 0;
+      }
 
       chatMessages.push({
         role: 'tool',
@@ -1387,6 +1476,17 @@ async function runOpenAICompatStream(params: AgentRunParams): Promise<void> {
 
     if (anyMutated) {
       emit('workspace_changed', {});
+    }
+
+    if (consecutiveSameFailCount >= 3) {
+      const msg =
+        '\n\n⚠️ 已自动熔断重复失败循环：连续 3 次调用完全相同的工具与参数均执行失败，已停止重试以避免死循环。请检查上方失败命令输出并调整策略。';
+      emit('text_delta', { text: msg });
+      emit('turn_done', {
+        usage: { inputTokens: totalInputTokens, outputTokens: totalOutputTokens },
+      });
+      emit('done', { aborted: false });
+      return;
     }
   }
 
@@ -1715,9 +1815,71 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
     let hasToolCalls = false;
     let emittedError = false;
     let lastErrorMessage: string | undefined;
+    const clampedMaxSteps = Math.min(Math.max(1, params.maxSteps ?? 12), 40);
+    const maxTotalToolCalls = Math.max(clampedMaxSteps * 2, 16);
+    const toolCallArgsMap = new Map<
+      string,
+      { name: ToolName; args: Record<string, unknown>; signature: string }
+    >();
+    const signatureCallCounts = new Map<string, number>();
+    let lastFailSignature = '';
+    let consecutiveSameFailCount = 0;
+    let assistantTurnCount = 0;
+    let toolExecutionCount = 0;
+    let circuitBroken = false;
+    let lastSteeredSignature = '';
     const toolTimers = new Map<string, number>();
     let rpcEvents: string[] = [];
     let resolvedModel: string | undefined;
+
+    const sendPiSteer = (steerMessage: string) => {
+      try {
+        child.stdin.write(
+          JSON.stringify({
+            id: `loop_guard_${Date.now()}`,
+            type: 'steer',
+            message: steerMessage,
+          }) + '\n'
+        );
+      } catch {
+        // ignore
+      }
+    };
+
+    const triggerLoopCircuitBreaker = (reason: string) => {
+      if (circuitBroken || settled) return;
+      circuitBroken = true;
+      hasAssistantText = true;
+      console.warn(`[pi-rpc] circuit breaker triggered pid=${child.pid}: ${reason}`);
+      emit('text_delta', { text: `\n\n⚠️ ${reason}` });
+      reportError(reason);
+
+      if (pooledEntry && sessionId) {
+        abortPiSession(sessionId);
+      } else {
+        try {
+          child.stdin.write(JSON.stringify({ type: 'abort' }) + '\n');
+        } catch {
+          // ignore
+        }
+      }
+
+      setTimeout(() => {
+        if (!settled) {
+          if (pooledEntry && sessionId) {
+            destroyPiSession(sessionId);
+          } else {
+            try {
+              child.kill('SIGTERM');
+            } catch {
+              // ignore
+            }
+          }
+          emit('done', { aborted: false });
+          finish();
+        }
+      }, 600);
+    };
 
     const emitTrace = () => {
       emit('engine_trace', {
@@ -1821,6 +1983,7 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
         const msg = evt.message as PiRpcMessage | undefined;
         const role = msg?.role;
         if (role === 'assistant') {
+          assistantTurnCount += 1;
           streamedTextForTurn = false;
           streamedThoughtForTurn = false;
         }
@@ -1909,21 +2072,43 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
           }
         }
       } else if (type === 'tool_execution_start') {
+        if (circuitBroken) return;
         hasToolCalls = true;
+        toolExecutionCount += 1;
         const id = String(evt.toolCallId || `pi_${Date.now()}`);
         const name = String(evt.toolName || evt.tool || 'bash') as ToolName;
+        const args = (evt.args as Record<string, unknown>) ?? {};
+        const signature = stableToolSignature(name, args);
+        const totalForSig = (signatureCallCounts.get(signature) ?? 0) + 1;
+        signatureCallCounts.set(signature, totalForSig);
+        toolCallArgsMap.set(id, { name, args, signature });
         toolTimers.set(id, Date.now());
         rpcEvents = appendRpcEvent(rpcEvents, `tool_start(${name})`);
         emitTrace();
         emit('tool_start', {
           id,
           name,
-          args: (evt.args as Record<string, unknown>) ?? {},
+          args,
         });
+
+        if (toolExecutionCount > maxTotalToolCalls || assistantTurnCount > clampedMaxSteps + 1) {
+          triggerLoopCircuitBreaker(
+            `已自动熔断：本轮工具调用次数超过上限（工具调用 ${toolExecutionCount} 次 / 轮次 ${assistantTurnCount}，上限 ${clampedMaxSteps} 步）。`
+          );
+          return;
+        }
+        if (totalForSig >= 4) {
+          triggerLoopCircuitBreaker(
+            `已自动熔断重复工具死循环：\`${name}\` 使用完全相同参数已连续/累计调用 ${totalForSig} 次。`
+          );
+          return;
+        }
       } else if (type === 'tool_execution_end') {
         const id = String(evt.toolCallId || '');
         const name = String(evt.toolName || evt.tool || 'bash') as ToolName;
         const start = toolTimers.get(id);
+        const callMeta = toolCallArgsMap.get(id);
+        toolCallArgsMap.delete(id);
         const isErr = Boolean(evt.isError);
         rpcEvents = appendRpcEvent(rpcEvents, `tool_end(${name})`);
         emitTrace();
@@ -1968,20 +2153,57 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
           resultText = JSON.stringify(evt.result, null, 2);
         }
 
+        const pkillHint = callMeta
+          ? detectPkillSelfKillHint(name, callMeta.args, resultText, isErr)
+          : null;
+        const displayResult = pkillHint
+          ? `${resultText ? resultText + '\n\n' : ''}${pkillHint}`
+          : resultText;
+
         emit('tool_end', {
           id,
           name,
           status: isErr ? 'error' : 'done',
-          result: resultText,
+          result: displayResult,
           durationMs: start ? Date.now() - start : undefined,
         });
         if (name === 'write' || name === 'edit' || name === 'bash') {
           emit('workspace_changed', {});
         }
+
+        if (!circuitBroken && isErr && callMeta) {
+          if (callMeta.signature === lastFailSignature) {
+            consecutiveSameFailCount += 1;
+          } else {
+            lastFailSignature = callMeta.signature;
+            consecutiveSameFailCount = 1;
+          }
+
+          if (consecutiveSameFailCount >= 3) {
+            triggerLoopCircuitBreaker(
+              pkillHint
+                ? `已自动熔断重复失败循环：\`bash\` 连续 ${consecutiveSameFailCount} 次因 pkill -f 匹配到自身命令行返回 143（SIGTERM）而失败。请改用 pkill -f "[p]ython..." 或 lsof/pgrep 精准杀进程。`
+                : `已自动熔断重复失败循环：工具 \`${name}\` 使用完全相同参数连续失败 ${consecutiveSameFailCount} 次，已停止重试。`
+            );
+          } else if (
+            (pkillHint || consecutiveSameFailCount === 2) &&
+            lastSteeredSignature !== callMeta.signature
+          ) {
+            lastSteeredSignature = callMeta.signature;
+            sendPiSteer(
+              pkillHint
+                ? '警告：刚才的 bash 命令返回了退出码 143（SIGTERM），因为 `pkill -f` 匹配到了当前 bash 自身的命令行导致自杀！严禁再执行相同的 pkill -f 命令！请改用字符类写法如 `pkill -f "[p]ython.*demo/web/app.py"` 或先用 `lsof -ti :端口` / `pgrep -f` 查 PID 再 kill。'
+                : `警告：你已经连续 2 次以完全相同的参数调用 \`${name}\` 且均失败。严禁原样重试！请先排查失败原因、更换命令或参数，或直接向用户说明阻塞原因。`
+            );
+          }
+        } else if (!isErr) {
+          lastFailSignature = '';
+          consecutiveSameFailCount = 0;
+        }
       } else if (type === 'agent_end' || type === 'agent_settled') {
         rpcEvents = appendRpcEvent(rpcEvents, type);
         emitTrace();
-        if (type === 'agent_settled' || evt.willRetry !== true) {
+        if (type === 'agent_settled' || evt.willRetry !== true || circuitBroken) {
           if (!emittedError && !hasAssistantText && !hasToolCalls && !signal.aborted) {
             const fallbackErr =
               lastErrorMessage ||
@@ -1994,10 +2216,14 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
             reportError(fallbackErr);
           }
           console.log(
-            `[pi-rpc] done pid=${child.pid} pooled=${Boolean(pooledEntry)} model=${resolvedModel ?? (model || 'default')} images=${latestPiImages.length} text=${hasAssistantText} tools=${hasToolCalls} events=${rpcEvents.join(' -> ')}`
+            `[pi-rpc] done pid=${child.pid} pooled=${Boolean(pooledEntry)} model=${resolvedModel ?? (model || 'default')} images=${latestPiImages.length} text=${hasAssistantText} tools=${hasToolCalls} circuitBroken=${circuitBroken} events=${rpcEvents.join(' -> ')}`
           );
           if (pooledEntry) {
             pooledEntry.turnsServed += 1;
+            if (circuitBroken && sessionId) {
+              // Evict poisoned/interrupted process so next turn starts cleanly
+              destroyPiSession(sessionId);
+            }
           } else {
             try {
               child.stdin.end();
@@ -2006,7 +2232,7 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
               // ignore
             }
           }
-          emit('done', { aborted: signal.aborted });
+          emit('done', { aborted: signal.aborted && !circuitBroken });
           finish();
         }
       }
