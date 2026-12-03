@@ -6,6 +6,7 @@ import type {
   DiffLine,
   WorkspaceBrowseResult,
   WorkspaceFileNode,
+  WorkspaceSearchHit,
   WorkspaceTemplate,
 } from '../src/types/pi.ts';
 
@@ -569,6 +570,89 @@ export function grepWorkspace(pattern: string, targetPath = '.'): string[] {
 
   walk(fullTarget);
   return matches;
+}
+
+export function searchWorkspaceText(
+  query: string,
+  options?: { caseSensitive?: boolean; isRegex?: boolean; maxHits?: number }
+): WorkspaceSearchHit[] {
+  const trimmed = query.trim();
+  if (!trimmed) return [];
+
+  const flags = options?.caseSensitive ? '' : 'i';
+  let regex: RegExp;
+  if (options?.isRegex) {
+    try {
+      regex = new RegExp(trimmed, flags);
+    } catch {
+      regex = new RegExp(trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), flags);
+    }
+  } else {
+    regex = new RegExp(trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), flags);
+  }
+
+  const maxHits = Math.min(Math.max(1, options?.maxHits ?? 150), 300);
+  const hits: WorkspaceSearchHit[] = [];
+
+  const walk = (currentPath: string) => {
+    if (hits.length >= maxHits) return;
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(currentPath);
+    } catch {
+      return;
+    }
+    if (stat.isDirectory()) {
+      const name = path.basename(currentPath);
+      if (IGNORED_DIRS.has(name)) return;
+      let entries: string[] = [];
+      try {
+        entries = fs.readdirSync(currentPath);
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        walk(path.join(currentPath, entry));
+      }
+      return;
+    }
+    if (!stat.isFile() || stat.size > 512_000) return;
+
+    const ext = path.extname(currentPath).toLowerCase();
+    if (
+      ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.pdf', '.zip', '.woff', '.woff2', '.pt', '.safetensors'].includes(
+        ext
+      )
+    ) {
+      return;
+    }
+
+    const rel = path.relative(WORKSPACE_ROOT, currentPath);
+    let content = '';
+    try {
+      content = fs.readFileSync(currentPath, 'utf8');
+    } catch {
+      return;
+    }
+    if (content.includes('\u0000')) return;
+
+    const lines = content.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const m = regex.exec(lines[i]);
+      if (m) {
+        hits.push({
+          path: rel,
+          line: i + 1,
+          column: (m.index ?? 0) + 1,
+          preview: lines[i].trim().slice(0, 160),
+        });
+        if (hits.length >= maxHits) break;
+      }
+    }
+  };
+
+  walk(WORKSPACE_ROOT);
+  return hits;
 }
 
 export function findWorkspaceFiles(pattern = '', targetPath = '.'): string[] {

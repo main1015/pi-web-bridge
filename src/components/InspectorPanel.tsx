@@ -1,19 +1,12 @@
-import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   AlertCircle,
-  AtSign,
-  Check,
   CheckCircle2,
   Cpu,
-  FileCode2,
   Loader2,
-  Play,
   RefreshCw,
-  Save,
   ShieldCheck,
-  Terminal,
   Trash2,
-  X,
   Zap,
 } from 'lucide-react';
 import type {
@@ -22,41 +15,24 @@ import type {
   EngineTestResult,
   ExecutionMode,
   ModelSettings,
-  ShellHistoryEntry,
+  PiPoolEntryInfo,
   ThinkingOption,
   ToolName,
 } from '../types/pi';
 
-export type InspectorTab = 'file' | 'shell' | 'model' | 'tools';
+export type InspectorTab = 'model' | 'tools';
 
 interface InspectorPanelProps {
   activeTab: InspectorTab;
-  onChangeTab: (tab: InspectorTab) => void;
-  onClose?: () => void;
-  // File viewer/editor state
-  filePath: string | null;
-  fileContent: string;
-  fileMeta: { totalLines: number; size: number } | null;
-  fileLoading: boolean;
-  onSaveFile: (path: string, content: string) => Promise<void>;
-  onAttachFile: (path: string) => void;
-  // Web shell state
-  shellHistory: ShellHistoryEntry[];
-  shellRunning: boolean;
-  onRunShell: (command: string) => Promise<void>;
-  onClearShell: () => void;
-  // Model settings state
   modelSettings: ModelSettings;
   onChangeModelSettings: (next: Partial<ModelSettings>) => void;
   engineStatus: EngineStatus | null;
   onRefreshEngineStatus: (piCommand?: string) => Promise<void>;
-  // Tools & instructions state
   enabledTools: ToolName[];
   onToggleTool: (tool: ToolName) => void;
   onApplyToolPreset: (preset: 'full' | 'compact' | 'readonly' | 'chat') => void;
   customInstruction: string;
   onChangeCustomInstruction: (val: string) => void;
-  width?: number;
 }
 
 const ALL_TOOL_INFO: Array<{ name: ToolName; title: string; desc: string; category: string }> = [
@@ -83,7 +59,7 @@ const ENGINE_OPTIONS: Array<{ id: EngineMode; title: string; desc: string }> = [
   {
     id: 'pi-rpc',
     title: '本地 Pi CLI (RPC)',
-    desc: '桥接本机安装的 pi --mode rpc 进程',
+    desc: '桥接本机安装的 pi --mode rpc 长驻会话池',
   },
 ];
 
@@ -93,18 +69,6 @@ const PI_PRESETS = ['claude-sonnet-4-5', 'gpt-4o', 'gemini-2.5-pro'];
 
 export function InspectorPanel({
   activeTab,
-  onChangeTab,
-  onClose,
-  filePath,
-  fileContent,
-  fileMeta,
-  fileLoading,
-  onSaveFile,
-  onAttachFile,
-  shellHistory,
-  shellRunning,
-  onRunShell,
-  onClearShell,
   modelSettings,
   onChangeModelSettings,
   engineStatus,
@@ -114,29 +78,34 @@ export function InspectorPanel({
   onApplyToolPreset,
   customInstruction,
   onChangeCustomInstruction,
-  width,
 }: InspectorPanelProps) {
-  const [draft, setDraft] = useState(fileContent);
-  const [isEditing, setIsEditing] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [savedNotice, setSavedNotice] = useState(false);
   const [checkingEngine, setCheckingEngine] = useState(false);
   const [testingModel, setTestingModel] = useState(false);
   const [includeToolsInTest, setIncludeToolsInTest] = useState(true);
   const [testResult, setTestResult] = useState<EngineTestResult | null>(null);
+  const [poolEntries, setPoolEntries] = useState<PiPoolEntryInfo[]>([]);
+  const [loadingPool, setLoadingPool] = useState(false);
 
-  const [shellInput, setShellInput] = useState('');
-  const [cmdHistoryIdx, setCmdHistoryIdx] = useState(-1);
-  const shellEndRef = useRef<HTMLDivElement>(null);
+  const refreshPool = useCallback(async () => {
+    setLoadingPool(true);
+    try {
+      const res = await fetch('/api/engines/pool');
+      if (res.ok) {
+        const data = (await res.json()) as { pool?: PiPoolEntryInfo[] };
+        setPoolEntries(data.pool ?? []);
+      }
+    } catch {
+      // ignore
+    } finally {
+      setLoadingPool(false);
+    }
+  }, []);
 
   useEffect(() => {
-    setDraft(fileContent);
-    setIsEditing(false);
-  }, [filePath, fileContent]);
-
-  useEffect(() => {
-    shellEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [shellHistory]);
+    if (activeTab === 'model' && modelSettings.engine === 'pi-rpc') {
+      void refreshPool();
+    }
+  }, [activeTab, modelSettings.engine, refreshPool]);
 
   useEffect(() => {
     setTestResult(null);
@@ -149,49 +118,6 @@ export function InspectorPanel({
     modelSettings.piSlimMode,
     modelSettings.contextBudget,
   ]);
-
-  const isDirty = draft !== fileContent;
-
-  const handleSave = async () => {
-    if (!filePath || !isDirty) return;
-    setSaving(true);
-    try {
-      await onSaveFile(filePath, draft);
-      setSavedNotice(true);
-      setTimeout(() => setSavedNotice(false), 1800);
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleShellSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const cmd = shellInput.trim();
-    if (!cmd || shellRunning) return;
-    setShellInput('');
-    setCmdHistoryIdx(-1);
-    await onRunShell(cmd);
-  };
-
-  const handleShellKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    const cmds = shellHistory.map((h) => h.command);
-    if (e.key === 'ArrowUp' && cmds.length > 0) {
-      e.preventDefault();
-      const nextIdx = cmdHistoryIdx < cmds.length - 1 ? cmdHistoryIdx + 1 : cmds.length - 1;
-      setCmdHistoryIdx(nextIdx);
-      setShellInput(cmds[cmds.length - 1 - nextIdx]);
-    } else if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      if (cmdHistoryIdx <= 0) {
-        setCmdHistoryIdx(-1);
-        setShellInput('');
-      } else {
-        const nextIdx = cmdHistoryIdx - 1;
-        setCmdHistoryIdx(nextIdx);
-        setShellInput(cmds[cmds.length - 1 - nextIdx]);
-      }
-    }
-  };
 
   const handleSwitchEngine = (engine: EngineMode) => {
     if (engine === modelSettings.engine) return;
@@ -243,7 +169,13 @@ export function InspectorPanel({
     }
   };
 
-  const lines = draft.split('\n');
+  const handleDestroyPoolEntry = async (sessionId: string) => {
+    await fetch(`/api/engines/pool/${encodeURIComponent(sessionId)}`, {
+      method: 'DELETE',
+    });
+    await refreshPool();
+  };
+
   const modelPresets =
     modelSettings.engine === 'gemini'
       ? GEMINI_PRESETS
@@ -252,275 +184,15 @@ export function InspectorPanel({
       : PI_PRESETS;
 
   return (
-    <aside
-      style={width ? ({ '--inspector-w': `${width}px` } as CSSProperties) : undefined}
-      className="w-full md:w-[var(--inspector-w,460px)] shrink-0 border-l border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 flex flex-col h-full overflow-hidden"
-    >
-      {/* Inspector Tab Strip */}
-      <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50">
-        <div className="flex items-center gap-1 p-0.5 bg-slate-200/70 dark:bg-slate-800 rounded-lg overflow-x-auto">
-          <button
-            type="button"
-            onClick={() => onChangeTab('file')}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-              activeTab === 'file'
-                ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 shadow-xs'
-                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-            }`}
-          >
-            <FileCode2 className="w-3.5 h-3.5" />
-            <span>文件</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => onChangeTab('shell')}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-              activeTab === 'shell'
-                ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 shadow-xs'
-                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-            }`}
-          >
-            <Terminal className="w-3.5 h-3.5" />
-            <span>终端</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => onChangeTab('model')}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-              activeTab === 'model'
-                ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 shadow-xs'
-                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-            }`}
-          >
-            <Cpu className="w-3.5 h-3.5" />
-            <span>模型设置</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => onChangeTab('tools')}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-              activeTab === 'tools'
-                ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 shadow-xs'
-                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-            }`}
-          >
-            <ShieldCheck className="w-3.5 h-3.5" />
-            <span>工具</span>
-          </button>
-        </div>
-
-        {onClose && (
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="关闭检查面板"
-            className="p-1.5 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-800 transition-colors shrink-0"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        )}
-      </div>
-
-      {/* Tab 1: File Viewer / Editor */}
-      {activeTab === 'file' && (
-        <div className="flex-1 flex flex-col min-h-0">
-          {!filePath ? (
-            <div className="flex-1 flex flex-col items-center justify-center p-6 text-center text-slate-500 dark:text-slate-400">
-              <FileCode2 className="w-8 h-8 mb-3 opacity-40" />
-              <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
-                未选择工作区文件
-              </p>
-              <p className="text-xs mt-1 max-w-xs leading-relaxed">
-                在左侧工作区点击任意文件即可实时预览、在线编辑，或查看工具修改后的代码。
-              </p>
-            </div>
-          ) : (
-            <>
-              <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-slate-200 dark:border-slate-800 text-xs">
-                <div className="min-w-0">
-                  <div className="font-mono font-medium text-slate-900 dark:text-slate-100 truncate">
-                    {filePath}
-                  </div>
-                  {fileMeta && (
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                      {fileMeta.totalLines} 行 · {fileMeta.size} B
-                      {isDirty ? ' · 未保存修改' : ''}
-                    </div>
-                  )}
-                </div>
-
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => onAttachFile(filePath)}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
-                  >
-                    <AtSign className="w-3 h-3" />
-                    <span>引用</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setIsEditing((v) => !v)}
-                    className={`px-2 py-1 rounded border transition-colors whitespace-nowrap ${
-                      isEditing
-                        ? 'border-slate-900 bg-slate-900 text-white dark:border-slate-100 dark:bg-slate-100 dark:text-slate-950'
-                        : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-                    }`}
-                  >
-                    {isEditing ? '预览' : '编辑'}
-                  </button>
-                  {isDirty && (
-                    <button
-                      type="button"
-                      disabled={saving}
-                      onClick={handleSave}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600 text-white hover:bg-emerald-700 transition-colors whitespace-nowrap disabled:opacity-50"
-                    >
-                      {saving ? (
-                        <Loader2 className="w-3 h-3 animate-spin" />
-                      ) : savedNotice ? (
-                        <Check className="w-3 h-3" />
-                      ) : (
-                        <Save className="w-3 h-3" />
-                      )}
-                      <span>{savedNotice ? '已保存' : '保存'}</span>
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {fileLoading ? (
-                <div className="flex-1 flex items-center justify-center text-xs text-slate-500">
-                  <Loader2 className="w-4 h-4 animate-spin mr-2" />
-                  <span>加载文件中...</span>
-                </div>
-              ) : isEditing ? (
-                <textarea
-                  value={draft}
-                  onChange={(e) => setDraft(e.target.value)}
-                  onKeyDown={(e) => {
-                    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
-                      e.preventDefault();
-                      handleSave();
-                    }
-                  }}
-                  spellCheck={false}
-                  className="flex-1 w-full p-3.5 font-mono text-xs leading-6 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 resize-none focus:outline-none"
-                />
-              ) : (
-                <div className="flex-1 overflow-auto py-3 text-xs font-mono leading-6">
-                  {lines.map((line, i) => (
-                    <div
-                      key={i}
-                      className="flex px-3 hover:bg-slate-100/70 dark:hover:bg-slate-900/60"
-                    >
-                      <span className="w-9 shrink-0 select-none text-right pr-3 text-slate-400 dark:text-slate-600 tabular-nums">
-                        {i + 1}
-                      </span>
-                      <span className="whitespace-pre text-slate-800 dark:text-slate-200">
-                        {line || ' '}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </>
-          )}
-        </div>
-      )}
-
-      {/* Tab 2: Interactive Web Shell */}
-      {activeTab === 'shell' && (
-        <div className="flex-1 flex flex-col min-h-0">
-          <div className="flex items-center justify-between px-3 py-2 border-b border-slate-200 dark:border-slate-800 text-xs">
-            <span className="text-slate-600 dark:text-slate-400 font-mono">
-              cwd: workspace
-            </span>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => onRunShell('npm test')}
-                disabled={shellRunning}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
-              >
-                <Play className="w-3 h-3" />
-                <span>运行测试</span>
-              </button>
-              {shellHistory.length > 0 && (
-                <button
-                  type="button"
-                  onClick={onClearShell}
-                  className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
-                  title="清空终端记录"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
-              )}
-            </div>
-          </div>
-
-          <div className="flex-1 overflow-y-auto p-3 space-y-3 bg-slate-950 text-slate-200 font-mono text-xs">
-            {shellHistory.length === 0 ? (
-              <div className="text-slate-500 py-4 leading-relaxed">
-                可直接在此运行任意工作区 Shell 命令（如 <code className="text-slate-300">ls -la</code>、<code className="text-slate-300">node src/index.mjs</code>、<code className="text-slate-300">npm test</code>），无需切换到本地命令行。
-              </div>
-            ) : (
-              shellHistory.map((entry) => (
-                <div
-                  key={entry.id}
-                  className="space-y-1.5 pb-3 border-b border-slate-800/80 last:border-b-0"
-                >
-                  <div className="flex items-center justify-between gap-2 text-slate-400">
-                    <div className="text-slate-100 font-semibold break-all">
-                      <span className="text-emerald-400 mr-1.5">$</span>
-                      {entry.command}
-                    </div>
-                    <span className="text-[11px] tabular-nums shrink-0">
-                      exit {entry.exitCode ?? '?'} · {entry.durationMs}ms
-                    </span>
-                  </div>
-                  {entry.stdout && (
-                    <pre className="whitespace-pre-wrap break-words text-slate-300 leading-relaxed">
-                      {entry.stdout}
-                    </pre>
-                  )}
-                  {entry.stderr && (
-                    <pre className="whitespace-pre-wrap break-words text-red-400 leading-relaxed">
-                      {entry.stderr}
-                    </pre>
-                  )}
-                </div>
-              ))
-            )}
-            <div ref={shellEndRef} />
-          </div>
-
-          <form
-            onSubmit={handleShellSubmit}
-            className="flex items-center gap-2 px-3 py-2.5 border-t border-slate-800 bg-slate-900"
-          >
-            <span className="font-mono text-xs text-emerald-400 font-semibold select-none">$</span>
-            <input
-              type="text"
-              value={shellInput}
-              onChange={(e) => setShellInput(e.target.value)}
-              onKeyDown={handleShellKeyDown}
-              placeholder="输入 bash 命令并按 Enter 执行..."
-              className="flex-1 bg-transparent font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none"
-            />
-            {shellRunning && <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-400" />}
-          </form>
-        </div>
-      )}
-
-      {/* Tab 3: Model & Engine Settings */}
+    <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
       {activeTab === 'model' && (
         <div className="flex-1 overflow-y-auto p-4 space-y-5">
           {/* Engine Mode Selector */}
           <div>
             <div className="flex items-center justify-between mb-2">
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                执行引擎
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                <Cpu className="w-4 h-4 text-slate-500" />
+                <span>执行引擎</span>
               </h3>
               <button
                 type="button"
@@ -667,12 +339,14 @@ export function InspectorPanel({
                 </button>
               </div>
               <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5 leading-relaxed">
-                本地 Ollama 无需密钥；若连接远端兼容接口，可在服务端 <code className="font-mono">.env</code> 中设置 <code className="font-mono">OPENAI_API_KEY</code>。
+                本地 Ollama 无需密钥；若连接远端兼容接口，可在服务端{' '}
+                <code className="font-mono">.env</code> 中设置{' '}
+                <code className="font-mono">OPENAI_API_KEY</code>。
               </p>
             </div>
           )}
 
-          {/* Pi CLI RPC Bridge Options */}
+          {/* Pi CLI RPC Bridge Options & Session Pool */}
           {modelSettings.engine === 'pi-rpc' && (
             <div className="space-y-3">
               <div>
@@ -725,13 +399,59 @@ export function InspectorPanel({
                 </div>
               </label>
 
-              <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-                该模式通过 <code className="font-mono">pi --mode rpc</code> 直接驱动你本机安装的官方 <code className="font-mono">@mariozechner/pi-coding-agent</code>，复用你本地的 Pi 配置与凭证。
-              </p>
+              {/* Persistent Pi RPC Session Pool Monitor */}
+              <div className="p-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-slate-800 dark:text-slate-200">
+                    长驻 Pi RPC 会话池 ({poolEntries.length})
+                  </span>
+                  <button
+                    type="button"
+                    disabled={loadingPool}
+                    onClick={() => void refreshPool()}
+                    className="inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-slate-900 dark:hover:text-white"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${loadingPool ? 'animate-spin' : ''}`} />
+                    <span>刷新</span>
+                  </button>
+                </div>
+                {poolEntries.length === 0 ? (
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    暂无常驻进程。在「单轮 (含 AST 大纲)」模式下执行对话会自动保活进程并支持运行中真{' '}
+                    <code className="font-mono">steer</code> 纠偏。
+                  </p>
+                ) : (
+                  <div className="space-y-1.5">
+                    {poolEntries.map((p) => (
+                      <div
+                        key={p.sessionId}
+                        className="flex items-center justify-between gap-2 px-2 py-1.5 rounded bg-white dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 text-[11px] font-mono"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-slate-800 dark:text-slate-200 truncate tabular-nums">
+                            PID {p.pid ?? '?'} · {p.model} · {p.turnsServed} 轮
+                          </div>
+                          <div className="text-slate-400 truncate">
+                            {p.busy ? '执行中' : '空闲保活'} · {p.sessionId}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          title="销毁常驻进程"
+                          onClick={() => void handleDestroyPoolEntry(p.sessionId)}
+                          className="p-1 rounded text-slate-400 hover:text-red-600 dark:hover:text-red-400 shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
-          {/* Context Budget Selector (for local / limited context models) */}
+          {/* Context Budget Selector */}
           {modelSettings.engine !== 'gemini' && (
             <div>
               <div className="flex items-center justify-between mb-1.5">
@@ -766,13 +486,10 @@ export function InspectorPanel({
                   );
                 })}
               </div>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5 leading-relaxed">
-                设置后会自动裁剪历史对话并按需分块读取 <code className="font-mono">@</code> 引用文件，确保请求始终落在模型可用上下文内。
-              </p>
             </div>
           )}
 
-          {/* Execution Mode: Decomposed Multi-Step vs Single Turn */}
+          {/* Execution Mode */}
           <div>
             <div className="text-xs font-semibold text-slate-800 dark:text-slate-200 mb-1.5">
               任务执行策略 (Execution Mode)
@@ -780,8 +497,8 @@ export function InspectorPanel({
             <div className="grid grid-cols-2 gap-1.5">
               {(
                 [
-                  { id: 'decomposed', label: '自动 AST 拆解 (默认)' },
-                  { id: 'single', label: '单轮 (含 AST 大纲)' },
+                  { id: 'decomposed', label: '自动 AST 拆解 (8K)' },
+                  { id: 'single', label: '单轮 (长驻池 + AST)' },
                 ] as Array<{ id: ExecutionMode; label: string }>
               ).map((opt) => {
                 const effectiveMode: ExecutionMode =
@@ -805,7 +522,8 @@ export function InspectorPanel({
               })}
             </div>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5 leading-relaxed">
-              读取或 <code className="font-mono">@</code> 引用代码文件时均会自动提取 AST 大纲（<code className="font-mono">[Lstart-Lend]</code>）并按行段按需读取；「自动 AST 拆解」还会结合本地 RAG 与独立微上下文分步精读，适配 8K 小上下文。
+              「自动 AST 拆解」用独立微上下文保底 8K 本地模型；「单轮」复用长驻{' '}
+              <code className="font-mono">pi</code> 会话池支持实时插话引导。
             </p>
           </div>
 
@@ -817,7 +535,8 @@ export function InspectorPanel({
             <div className="grid grid-cols-3 gap-1.5">
               {(['LOW', 'MEDIUM', 'HIGH'] as ThinkingOption[]).map((lvl) => {
                 const active = modelSettings.thinkingLevel === lvl;
-                const label = lvl === 'LOW' ? '低 (LOW)' : lvl === 'MEDIUM' ? '中 (MEDIUM)' : '高 (HIGH)';
+                const label =
+                  lvl === 'LOW' ? '低 (LOW)' : lvl === 'MEDIUM' ? '中 (MEDIUM)' : '高 (HIGH)';
                 return (
                   <button
                     key={lvl}
@@ -862,7 +581,7 @@ export function InspectorPanel({
             </div>
           )}
 
-          {/* Connection Test Action & Output */}
+          {/* Connection Test */}
           <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-3">
             {modelSettings.engine === 'pi-rpc' && (
               <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400 cursor-pointer select-none">
@@ -932,64 +651,19 @@ export function InspectorPanel({
                     {testResult.error}
                   </div>
                 )}
-                {testResult.trace && (
-                  <div
-                    className={`pt-1.5 mt-1.5 border-t space-y-1 font-mono text-[11px] opacity-90 ${
-                      testResult.ok
-                        ? 'border-emerald-200/70 dark:border-emerald-900/50'
-                        : 'border-red-200/70 dark:border-red-900/50'
-                    }`}
-                  >
-                    {testResult.trace.engine === 'pi-rpc' && (
-                      <>
-                        <div className="flex flex-wrap gap-x-3 gap-y-0.5 tabular-nums">
-                          <span>已通过本地 pi CLI 进程执行</span>
-                          {testResult.trace.pid && <span>PID {testResult.trace.pid}</span>}
-                          {testResult.trace.resolvedModel && (
-                            <span>解析模型: {testResult.trace.resolvedModel}</span>
-                          )}
-                        </div>
-                        {testResult.trace.piPath && (
-                          <div className="break-all opacity-80">路径：{testResult.trace.piPath}</div>
-                        )}
-                        {testResult.trace.command && (
-                          <div className="break-all opacity-80">命令：{testResult.trace.command}</div>
-                        )}
-                        {testResult.trace.rpcEvents && testResult.trace.rpcEvents.length > 0 && (
-                          <div className="break-words opacity-80">
-                            RPC 事件：{testResult.trace.rpcEvents.join(' → ')}
-                          </div>
-                        )}
-                      </>
-                    )}
-                    {testResult.trace.engine === 'openai-compat' && testResult.trace.command && (
-                      <div className="break-all opacity-80">
-                        接口：{testResult.trace.command}
-                        {testResult.trace.resolvedModel
-                          ? ` · 模型 ${testResult.trace.resolvedModel}`
-                          : ''}
-                      </div>
-                    )}
-                    {testResult.trace.engine === 'gemini' && testResult.trace.resolvedModel && (
-                      <div className="break-all opacity-80">
-                        直连 Gemini API · 模型 {testResult.trace.resolvedModel}
-                      </div>
-                    )}
-                  </div>
-                )}
               </div>
             )}
           </div>
         </div>
       )}
 
-      {/* Tab 4: Tool Allowlist (--tools) & System Prompt */}
       {activeTab === 'tools' && (
         <div className="flex-1 overflow-y-auto p-4 space-y-5">
           <div>
             <div className="flex items-center justify-between mb-2">
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                工具权限控制 (--tools)
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                <ShieldCheck className="w-4 h-4 text-slate-500" />
+                <span>工具权限控制 (--tools)</span>
               </h3>
               <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
                 已启用 {enabledTools.length}/7 · 约 {enabledTools.length * 200} tok
@@ -1078,6 +752,6 @@ export function InspectorPanel({
           </div>
         </div>
       )}
-    </aside>
+    </div>
   );
 }

@@ -8,6 +8,8 @@ export type ExecutionMode = 'single' | 'decomposed';
 
 export type ModelOption = string;
 
+export type WorkbenchLayoutMode = 'split' | 'editor' | 'chat';
+
 export interface ModelSettings {
   engine: EngineMode;
   model: string;
@@ -39,6 +41,17 @@ export interface EngineTrace {
   cwd?: string;
   rpcEvents?: string[];
   subRunsCount?: number;
+  pooled?: boolean;
+}
+
+export interface PiPoolEntryInfo {
+  sessionId: string;
+  pid?: number;
+  cwd: string;
+  model: string;
+  busy: boolean;
+  turnsServed: number;
+  lastActiveAt: number;
 }
 
 export interface EngineTestResult {
@@ -80,6 +93,26 @@ export interface DecomposedStep {
   estimatedTokens?: number;
 }
 
+export interface CheckpointFileDiff {
+  path: string;
+  status: 'added' | 'modified' | 'deleted';
+  beforeContent: string;
+  afterContent: string;
+  additions: number;
+  deletions: number;
+}
+
+export interface CheckpointRecord {
+  id: string;
+  sessionId: string;
+  messageId?: string;
+  createdAt: number;
+  kind: 'git' | 'snapshot';
+  label: string;
+  rolledBack?: boolean;
+  changedFiles: CheckpointFileDiff[];
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant' | 'system';
@@ -87,6 +120,7 @@ export interface ChatMessage {
   thinking?: string;
   toolCalls?: ToolCallEvent[];
   planSteps?: DecomposedStep[];
+  checkpoint?: CheckpointRecord;
   attachedFiles?: string[];
   timestamp: number;
   model?: string;
@@ -134,12 +168,38 @@ export interface WorkspaceFileNode {
   children?: WorkspaceFileNode[];
 }
 
+export interface WorkspaceSearchHit {
+  path: string;
+  line: number;
+  column: number;
+  preview: string;
+}
+
+export interface EditorTab {
+  path: string;
+  content: string;
+  savedContent: string;
+  language: string;
+  loading?: boolean;
+  revealLine?: number;
+}
+
+export interface DiffReviewState {
+  checkpointId?: string;
+  path: string;
+  originalContent: string;
+  modifiedContent: string;
+  label?: string;
+}
+
 export interface ShellHistoryEntry {
   id: string;
+  runId?: string;
   command: string;
   stdout: string;
   stderr: string;
   exitCode: number | null;
+  status?: 'running' | 'done' | 'aborted' | 'error';
   durationMs: number;
   timestamp: number;
 }

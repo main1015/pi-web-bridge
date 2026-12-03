@@ -42,6 +42,8 @@ import {
   type FileOutline,
   type RagFileMatch,
 } from './codeIndex.ts';
+import { abortPiSession, acquirePooledPiProcess } from './piPool.ts';
+import { createCheckpoint, finalizeCheckpoint } from './checkpoints.ts';
 
 function getAiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -774,6 +776,8 @@ export async function detectEnginesStatus(piCommand = 'pi'): Promise<EngineStatu
 }
 
 export interface AgentRunParams {
+  sessionId?: string;
+  usePool?: boolean;
   engine?: EngineMode;
   executionMode?: ExecutionMode;
   messages: ChatMessage[];
@@ -1489,6 +1493,8 @@ function getIsolatedPiCwd(): string {
 
 async function runPiRpcStream(params: AgentRunParams): Promise<void> {
   const {
+    sessionId,
+    usePool = false,
     messages,
     model,
     thinkingLevel,
@@ -1506,12 +1512,12 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
   } = params;
 
   const effectiveCwd = cwdOverride || WORKSPACE_ROOT;
-  const promptText = buildPiPromptText(messages, {
+  const fullPromptText = buildPiPromptText(messages, {
     enabledTools,
     contextBudget,
     slimMode: piSlimMode,
   });
-  if (!promptText) {
+  if (!fullPromptText) {
     emit('done', { aborted: false });
     return;
   }
@@ -1530,12 +1536,45 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
 
   const piPath = await resolveExecutablePath(piCommand);
   const fullCommand = formatPiCommand(piCommand, cliArgs);
+  const shouldPool = Boolean(usePool && sessionId && !cwdOverride);
+
+  let pooledEntry: ReturnType<typeof acquirePooledPiProcess>['entry'] | undefined;
+  let reusedFromPool = false;
+
+  if (shouldPool && sessionId) {
+    const acquired = acquirePooledPiProcess({
+      sessionId,
+      piCommand,
+      cliArgs,
+      cwd: effectiveCwd,
+      model: model || 'default',
+    });
+    pooledEntry = acquired.entry;
+    reusedFromPool = acquired.reused;
+  }
+
+  const latestUserOnlyPrompt = (() => {
+    if (!reusedFromPool) return fullPromptText;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role === 'user') {
+        return buildPiPromptText([messages[i]], {
+          enabledTools,
+          contextBudget,
+          slimMode: piSlimMode,
+        });
+      }
+    }
+    return fullPromptText;
+  })();
+  const promptToSend = latestUserOnlyPrompt || fullPromptText;
 
   await new Promise<void>((resolve, reject) => {
-    const child = spawn(piCommand, cliArgs, {
-      cwd: effectiveCwd,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
+    const child = pooledEntry
+      ? pooledEntry.child
+      : spawn(piCommand, cliArgs, {
+          cwd: effectiveCwd,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
 
     let stdoutBuf = '';
     let stderrBuf = '';
@@ -1558,8 +1597,9 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
         pid: child.pid,
         piPath,
         resolvedModel,
-        cwd: WORKSPACE_ROOT,
+        cwd: effectiveCwd,
         rpcEvents,
+        pooled: Boolean(pooledEntry),
       } satisfies EngineTrace);
     };
 
@@ -1576,7 +1616,7 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
 
     if (child.pid) {
       console.log(
-        `[pi-rpc] spawn pid=${child.pid} bin=${piPath ?? piCommand} cwd=${WORKSPACE_ROOT} cmd=${fullCommand}`
+        `[pi-rpc] ${reusedFromPool ? 'reuse-pool' : 'spawn'} pid=${child.pid} bin=${piPath ?? piCommand} cwd=${effectiveCwd} cmd=${fullCommand}`
       );
       emitTrace();
     }
@@ -1585,6 +1625,11 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
       if (settled) return;
       settled = true;
       signal.removeEventListener('abort', onAbort);
+      if (pooledEntry) {
+        pooledEntry.activeTurn = null;
+        pooledEntry.busy = false;
+        pooledEntry.lastActiveAt = Date.now();
+      }
       if (err) {
         reject(err);
       } else {
@@ -1593,239 +1638,290 @@ async function runPiRpcStream(params: AgentRunParams): Promise<void> {
     };
 
     const onAbort = () => {
-      try {
-        child.stdin.write(JSON.stringify({ type: 'abort' }) + '\n');
-      } catch {
-        // ignore
+      if (pooledEntry && sessionId) {
+        abortPiSession(sessionId);
+      } else {
+        try {
+          child.stdin.write(JSON.stringify({ type: 'abort' }) + '\n');
+        } catch {
+          // ignore
+        }
       }
       setTimeout(() => {
         if (!settled) {
-          child.kill('SIGTERM');
+          try {
+            child.kill('SIGTERM');
+          } catch {
+            // ignore
+          }
           emit('done', { aborted: true });
           finish();
         }
-      }, 300);
+      }, 350);
     };
 
     if (signal.aborted) {
-      child.kill('SIGTERM');
+      if (!pooledEntry) {
+        child.kill('SIGTERM');
+      }
       emit('done', { aborted: true });
       finish();
       return;
     }
     signal.addEventListener('abort', onAbort, { once: true });
 
-    child.on('error', (err) => {
-      finish(
-        new Error(
-          `无法启动本地 pi CLI (${piCommand})：${err.message}。请确认已安装 @mariozechner/pi-coding-agent（npm i -g @mariozechner/pi-coding-agent）或切换回内置引擎。`
-        )
-      );
-    });
-
-    child.stderr.on('data', (chunk: Buffer) => {
-      const text = chunk.toString('utf8');
-      stderrBuf += text;
-      if (text.trim()) {
-        console.error(`[pi-rpc stderr pid=${child.pid}] ${text.trim()}`);
+    const handleJsonEvent = (evt: Record<string, unknown>) => {
+      const type = String(evt.type ?? '');
+      const maybeModel = extractResolvedModel(evt);
+      if (maybeModel) {
+        resolvedModel = maybeModel;
       }
-    });
+      const maybeError = extractPiMessageError(evt);
+      if (maybeError) {
+        lastErrorMessage = maybeError;
+      }
 
-    child.stdout.on('data', (chunk: Buffer) => {
-      stdoutBuf += chunk.toString('utf8');
-      const lines = stdoutBuf.split('\n');
-      stdoutBuf = lines.pop() ?? '';
-
-      for (const raw of lines) {
-        const line = raw.replace(/\r$/, '').trim();
-        if (!line) continue;
-
-        let evt: Record<string, unknown>;
-        try {
-          evt = JSON.parse(line);
-        } catch {
-          continue;
+      if (type === 'response') {
+        const cmd = typeof evt.command === 'string' ? evt.command : 'rpc';
+        rpcEvents = appendRpcEvent(rpcEvents, `response(${cmd})`);
+        emitTrace();
+        if (evt.success === false) {
+          reportError(String(evt.error || 'pi RPC command failed'));
         }
-
-        const type = String(evt.type ?? '');
-        const maybeModel = extractResolvedModel(evt);
-        if (maybeModel) {
-          resolvedModel = maybeModel;
+      } else if (type === 'message_start') {
+        const msg = evt.message as PiRpcMessage | undefined;
+        const role = msg?.role;
+        if (role === 'assistant') {
+          streamedTextForTurn = false;
+          streamedThoughtForTurn = false;
         }
-        const maybeError = extractPiMessageError(evt);
-        if (maybeError) {
-          lastErrorMessage = maybeError;
+        rpcEvents = appendRpcEvent(rpcEvents, role ? `message_start(${role})` : 'message_start');
+        emitTrace();
+      } else if (type === 'message_update') {
+        rpcEvents = appendRpcEvent(rpcEvents, 'message_update');
+        const ae = (evt.assistantMessageEvent as Record<string, unknown>) || evt;
+        const aeType = String(ae.type ?? '');
+        if (aeType === 'text_delta' && typeof ae.delta === 'string') {
+          streamedTextForTurn = true;
+          hasAssistantText = true;
+          emit('text_delta', { text: ae.delta });
+        } else if (aeType === 'thinking_delta' && typeof ae.delta === 'string') {
+          streamedThoughtForTurn = true;
+          hasAssistantThought = true;
+          emit('thought_delta', { text: ae.delta });
+        } else if (aeType === 'error' && maybeError) {
+          reportError(maybeError);
+        } else if (typeof evt.delta === 'string') {
+          streamedTextForTurn = true;
+          hasAssistantText = true;
+          emit('text_delta', { text: evt.delta });
         }
+      } else if (type === 'message_end') {
+        const msg = evt.message as PiRpcMessage | undefined;
+        const role = msg?.role;
+        const stopTag = msg?.stopReason ? `:${msg.stopReason}` : '';
+        rpcEvents = appendRpcEvent(
+          rpcEvents,
+          role ? `message_end(${role}${stopTag})` : 'message_end'
+        );
+        emitTrace();
 
-        if (type === 'response') {
-          const cmd = typeof evt.command === 'string' ? evt.command : 'rpc';
-          rpcEvents = appendRpcEvent(rpcEvents, `response(${cmd})`);
-          emitTrace();
-          if (evt.success === false) {
-            reportError(String(evt.error || 'pi RPC command failed'));
-          }
-        } else if (type === 'message_start') {
-          const msg = evt.message as PiRpcMessage | undefined;
-          const role = msg?.role;
-          if (role === 'assistant') {
-            streamedTextForTurn = false;
-            streamedThoughtForTurn = false;
-          }
-          rpcEvents = appendRpcEvent(rpcEvents, role ? `message_start(${role})` : 'message_start');
-          emitTrace();
-        } else if (type === 'message_update') {
-          rpcEvents = appendRpcEvent(rpcEvents, 'message_update');
-          const ae = (evt.assistantMessageEvent as Record<string, unknown>) || evt;
-          const aeType = String(ae.type ?? '');
-          if (aeType === 'text_delta' && typeof ae.delta === 'string') {
-            streamedTextForTurn = true;
-            hasAssistantText = true;
-            emit('text_delta', { text: ae.delta });
-          } else if (aeType === 'thinking_delta' && typeof ae.delta === 'string') {
-            streamedThoughtForTurn = true;
-            hasAssistantThought = true;
-            emit('thought_delta', { text: ae.delta });
-          } else if (aeType === 'error' && maybeError) {
-            reportError(maybeError);
-          } else if (typeof evt.delta === 'string') {
-            streamedTextForTurn = true;
-            hasAssistantText = true;
-            emit('text_delta', { text: evt.delta });
-          }
-        } else if (type === 'message_end') {
-          const msg = evt.message as PiRpcMessage | undefined;
-          const role = msg?.role;
-          const stopTag = msg?.stopReason ? `:${msg.stopReason}` : '';
-          rpcEvents = appendRpcEvent(
-            rpcEvents,
-            role ? `message_end(${role}${stopTag})` : 'message_end'
-          );
-          emitTrace();
-
-          if (msg?.role === 'assistant') {
-            if (Array.isArray(msg.content)) {
-              if (!streamedThoughtForTurn) {
-                const fullThinking = msg.content
-                  .filter((c) => c.type === 'thinking' && typeof c.thinking === 'string')
-                  .map((c) => c.thinking)
-                  .join('');
-                if (fullThinking) {
-                  hasAssistantThought = true;
-                  emit('thought_delta', { text: fullThinking });
-                }
-              }
-              if (!streamedTextForTurn) {
-                const fullText = msg.content
-                  .filter((c) => c.type === 'text' && typeof c.text === 'string')
-                  .map((c) => c.text)
-                  .join('');
-                if (fullText) {
-                  hasAssistantText = true;
-                  emit('text_delta', { text: fullText });
-                }
+        if (msg?.role === 'assistant') {
+          if (Array.isArray(msg.content)) {
+            if (!streamedThoughtForTurn) {
+              const fullThinking = msg.content
+                .filter((c) => c.type === 'thinking' && typeof c.thinking === 'string')
+                .map((c) => c.thinking)
+                .join('');
+              if (fullThinking) {
+                hasAssistantThought = true;
+                emit('thought_delta', { text: fullThinking });
               }
             }
-
-            if (msg.stopReason === 'error' || (typeof msg.errorMessage === 'string' && msg.errorMessage.trim())) {
-              reportError(
-                msg.errorMessage?.trim() ||
-                  'Pi 模型返回错误 (stopReason=error)，请检查模型或工具支持情况。'
-              );
+            if (!streamedTextForTurn) {
+              const fullText = msg.content
+                .filter((c) => c.type === 'text' && typeof c.text === 'string')
+                .map((c) => c.text)
+                .join('');
+              if (fullText) {
+                hasAssistantText = true;
+                emit('text_delta', { text: fullText });
+              }
             }
           }
-        } else if (type === 'tool_execution_start') {
-          hasToolCalls = true;
-          const id = String(evt.toolCallId || `pi_${Date.now()}`);
-          const name = String(evt.toolName || evt.tool || 'bash') as ToolName;
-          toolTimers.set(id, Date.now());
-          rpcEvents = appendRpcEvent(rpcEvents, `tool_start(${name})`);
-          emitTrace();
-          emit('tool_start', {
-            id,
-            name,
-            args: (evt.args as Record<string, unknown>) ?? {},
-          });
-        } else if (type === 'tool_execution_end') {
-          const id = String(evt.toolCallId || '');
-          const name = String(evt.toolName || evt.tool || 'bash') as ToolName;
-          const start = toolTimers.get(id);
-          const isErr = Boolean(evt.isError);
-          rpcEvents = appendRpcEvent(rpcEvents, `tool_end(${name})`);
-          emitTrace();
-          let resultText = '';
-          const resObj = evt.result as { content?: Array<{ text?: string }> } | string | undefined;
-          if (typeof resObj === 'string') {
-            resultText = resObj;
-          } else if (resObj && Array.isArray(resObj.content)) {
-            resultText = resObj.content.map((c) => c.text ?? '').join('\n');
-          } else if (evt.result !== undefined) {
-            resultText = JSON.stringify(evt.result, null, 2);
-          }
 
-          emit('tool_end', {
-            id,
-            name,
-            status: isErr ? 'error' : 'done',
-            result: resultText,
-            durationMs: start ? Date.now() - start : undefined,
-          });
-          if (name === 'write' || name === 'edit' || name === 'bash') {
-            emit('workspace_changed', {});
-          }
-        } else if (type === 'agent_end' || type === 'agent_settled') {
-          rpcEvents = appendRpcEvent(rpcEvents, type);
-          emitTrace();
-          if (type === 'agent_settled' || evt.willRetry !== true) {
-            if (!emittedError && !hasAssistantText && !hasToolCalls && !signal.aborted) {
-              const fallbackErr =
-                lastErrorMessage ||
-                stderrBuf.trim() ||
-                (hasAssistantThought
-                  ? 'Pi CLI 仅返回了推理思考过程（未输出正文，可能被上下文长度或推理预算截断）。'
-                  : enabledTools.length > 0
-                  ? 'Pi CLI 已结束但模型未返回任何内容（也未产生流式 token）。很可能是当前本地模型或 Provider 网关不支持 Function Calling（--tools）参数导致请求被直接拒绝。请尝试在右侧「工具权限」切换为「纯对话」再试，或检查服务端与模型网关日志。'
-                  : 'Pi CLI 已结束但未返回任何文本输出，请检查服务端终端或本地模型日志。');
-              reportError(fallbackErr);
-            }
-            console.log(
-              `[pi-rpc] done pid=${child.pid} model=${resolvedModel ?? (model || 'default')} text=${hasAssistantText} tools=${hasToolCalls} events=${rpcEvents.join(' -> ')}`
+          if (msg.stopReason === 'error' || (typeof msg.errorMessage === 'string' && msg.errorMessage.trim())) {
+            reportError(
+              msg.errorMessage?.trim() ||
+                'Pi 模型返回错误 (stopReason=error)，请检查模型或工具支持情况。'
             );
-            emit('done', { aborted: signal.aborted });
+          }
+        }
+      } else if (type === 'tool_execution_start') {
+        hasToolCalls = true;
+        const id = String(evt.toolCallId || `pi_${Date.now()}`);
+        const name = String(evt.toolName || evt.tool || 'bash') as ToolName;
+        toolTimers.set(id, Date.now());
+        rpcEvents = appendRpcEvent(rpcEvents, `tool_start(${name})`);
+        emitTrace();
+        emit('tool_start', {
+          id,
+          name,
+          args: (evt.args as Record<string, unknown>) ?? {},
+        });
+      } else if (type === 'tool_execution_end') {
+        const id = String(evt.toolCallId || '');
+        const name = String(evt.toolName || evt.tool || 'bash') as ToolName;
+        const start = toolTimers.get(id);
+        const isErr = Boolean(evt.isError);
+        rpcEvents = appendRpcEvent(rpcEvents, `tool_end(${name})`);
+        emitTrace();
+        let resultText = '';
+        const resObj = evt.result as { content?: Array<{ text?: string }> } | string | undefined;
+        if (typeof resObj === 'string') {
+          resultText = resObj;
+        } else if (resObj && Array.isArray(resObj.content)) {
+          resultText = resObj.content.map((c) => c.text ?? '').join('\n');
+        } else if (evt.result !== undefined) {
+          resultText = JSON.stringify(evt.result, null, 2);
+        }
+
+        emit('tool_end', {
+          id,
+          name,
+          status: isErr ? 'error' : 'done',
+          result: resultText,
+          durationMs: start ? Date.now() - start : undefined,
+        });
+        if (name === 'write' || name === 'edit' || name === 'bash') {
+          emit('workspace_changed', {});
+        }
+      } else if (type === 'agent_end' || type === 'agent_settled') {
+        rpcEvents = appendRpcEvent(rpcEvents, type);
+        emitTrace();
+        if (type === 'agent_settled' || evt.willRetry !== true) {
+          if (!emittedError && !hasAssistantText && !hasToolCalls && !signal.aborted) {
+            const fallbackErr =
+              lastErrorMessage ||
+              stderrBuf.trim() ||
+              (hasAssistantThought
+                ? 'Pi CLI 仅返回了推理思考过程（未输出正文，可能被上下文长度或推理预算截断）。'
+                : enabledTools.length > 0
+                ? 'Pi CLI 已结束但模型未返回任何内容（也未产生流式 token）。很可能是当前本地模型或 Provider 网关不支持 Function Calling（--tools）参数导致请求被直接拒绝。请尝试在右侧「工具权限」切换为「纯对话」再试，或检查服务端与模型网关日志。'
+                : 'Pi CLI 已结束但未返回任何文本输出，请检查服务端终端或本地模型日志。');
+            reportError(fallbackErr);
+          }
+          console.log(
+            `[pi-rpc] done pid=${child.pid} pooled=${Boolean(pooledEntry)} model=${resolvedModel ?? (model || 'default')} text=${hasAssistantText} tools=${hasToolCalls} events=${rpcEvents.join(' -> ')}`
+          );
+          if (pooledEntry) {
+            pooledEntry.turnsServed += 1;
+          } else {
             try {
               child.stdin.end();
               child.kill('SIGTERM');
             } catch {
               // ignore
             }
-            finish();
           }
+          emit('done', { aborted: signal.aborted });
+          finish();
         }
       }
-    });
+    };
 
-    child.on('close', (code) => {
-      if (!settled) {
-        emitTrace();
-        if (!emittedError && !hasAssistantText && !hasToolCalls && !signal.aborted) {
-          if (lastErrorMessage) {
-            reportError(lastErrorMessage);
-          } else if (stderrBuf.trim()) {
-            reportError(stderrBuf.trim());
-          } else if (code && code !== 0) {
-            reportError(`Pi CLI 异常退出 (exit code ${code})`);
+    if (pooledEntry) {
+      pooledEntry.busy = true;
+      pooledEntry.lastActiveAt = Date.now();
+      pooledEntry.activeTurn = {
+        onJsonEvent: handleJsonEvent,
+        onStderr: (text) => {
+          stderrBuf += text;
+        },
+        onExit: (code, err) => {
+          if (settled) return;
+          if (err) {
+            finish(
+              new Error(
+                `无法启动本地 pi CLI (${piCommand})：${err.message}。请确认已安装 @mariozechner/pi-coding-agent（npm i -g @mariozechner/pi-coding-agent）或切换回内置引擎。`
+              )
+            );
+            return;
           }
+          emitTrace();
+          if (!emittedError && !hasAssistantText && !hasToolCalls && !signal.aborted) {
+            if (lastErrorMessage) {
+              reportError(lastErrorMessage);
+            } else if (stderrBuf.trim()) {
+              reportError(stderrBuf.trim());
+            } else if (code && code !== 0) {
+              reportError(`Pi CLI 异常退出 (exit code ${code})`);
+            }
+          }
+          emit('done', { aborted: signal.aborted });
+          finish();
+        },
+      };
+    } else {
+      child.on('error', (err) => {
+        finish(
+          new Error(
+            `无法启动本地 pi CLI (${piCommand})：${err.message}。请确认已安装 @mariozechner/pi-coding-agent（npm i -g @mariozechner/pi-coding-agent）或切换回内置引擎。`
+          )
+        );
+      });
+
+      child.stderr.on('data', (chunk: Buffer) => {
+        const text = chunk.toString('utf8');
+        stderrBuf += text;
+        if (text.trim()) {
+          console.error(`[pi-rpc stderr pid=${child.pid}] ${text.trim()}`);
         }
-        emit('done', { aborted: signal.aborted });
-        finish();
-      }
-    });
+      });
+
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdoutBuf += chunk.toString('utf8');
+        const lines = stdoutBuf.split('\n');
+        stdoutBuf = lines.pop() ?? '';
+
+        for (const raw of lines) {
+          const line = raw.replace(/\r$/, '').trim();
+          if (!line) continue;
+
+          let evt: Record<string, unknown>;
+          try {
+            evt = JSON.parse(line);
+          } catch {
+            continue;
+          }
+          handleJsonEvent(evt);
+        }
+      });
+
+      child.on('close', (code) => {
+        if (!settled) {
+          emitTrace();
+          if (!emittedError && !hasAssistantText && !hasToolCalls && !signal.aborted) {
+            if (lastErrorMessage) {
+              reportError(lastErrorMessage);
+            } else if (stderrBuf.trim()) {
+              reportError(stderrBuf.trim());
+            } else if (code && code !== 0) {
+              reportError(`Pi CLI 异常退出 (exit code ${code})`);
+            }
+          }
+          emit('done', { aborted: signal.aborted });
+          finish();
+        }
+      });
+    }
 
     // Send prompt command over stdin JSONL
     child.stdin.write(
       JSON.stringify({
         id: `prompt_${Date.now()}`,
         type: 'prompt',
-        message: promptText,
+        message: promptToSend,
       }) + '\n'
     );
   });
@@ -1932,6 +2028,7 @@ async function runIsolatedSubTurn(
   try {
     await runSingleEngineStream({
       ...baseParams,
+      usePool: false,
       executionMode: 'single',
       messages: [subMessage],
       thinkingLevel: opts.thinkingLevel,
@@ -3224,11 +3321,64 @@ async function runDecomposedAgentStream(params: AgentRunParams): Promise<void> {
 export async function runAgentStream(params: AgentRunParams): Promise<void> {
   const mode =
     params.executionMode ?? ((params.engine || 'gemini') === 'gemini' ? 'single' : 'decomposed');
-  if (mode === 'decomposed') {
-    await runDecomposedAgentStream(params);
-    return;
+  const canMutate = params.enabledTools.some((t) => t === 'write' || t === 'edit' || t === 'bash');
+
+  let checkpointId: string | null = null;
+  if (canMutate && params.sessionId) {
+    const latestUserText =
+      [...params.messages].reverse().find((m) => m.role === 'user')?.content.trim() || 'Agent 修改';
+    try {
+      checkpointId = await createCheckpoint(params.sessionId, latestUserText.slice(0, 60));
+    } catch {
+      checkpointId = null;
+    }
   }
-  await runSingleEngineStream(params);
+
+  const originalEmit = params.emit;
+  let pendingDone: unknown | null = null;
+  let checkpointFinalized = false;
+
+  const finalizeAndEmitCheckpoint = async () => {
+    if (checkpointFinalized || !checkpointId) return;
+    checkpointFinalized = true;
+    try {
+      const ckpt = await finalizeCheckpoint(checkpointId);
+      if (ckpt && ckpt.changedFiles.length > 0) {
+        originalEmit('checkpoint', { checkpoint: ckpt });
+      }
+    } catch {
+      // ignore checkpoint failures
+    }
+  };
+
+  const wrappedEmit = (event: string, data: unknown) => {
+    if (event === 'done') {
+      pendingDone = data;
+      return;
+    }
+    originalEmit(event, data);
+  };
+
+  try {
+    if (mode === 'decomposed') {
+      await runDecomposedAgentStream({
+        ...params,
+        usePool: false,
+        emit: wrappedEmit,
+      });
+    } else {
+      await runSingleEngineStream({
+        ...params,
+        usePool: params.usePool ?? (params.engine === 'pi-rpc' && Boolean(params.sessionId)),
+        emit: wrappedEmit,
+      });
+    }
+  } finally {
+    await finalizeAndEmitCheckpoint();
+    if (pendingDone !== null) {
+      originalEmit('done', pendingDone);
+    }
+  }
 }
 
 export interface EngineTestParams {

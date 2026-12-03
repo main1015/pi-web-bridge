@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -6,24 +6,37 @@ import {
   ChevronDown,
   ChevronRight,
   CircleDashed,
+  Columns2,
+  Cpu,
   FileCode2,
   GitBranch,
+  GitCompareArrows,
   Loader2,
+  MessageSquare,
   Moon,
   PanelLeft,
   PanelRight,
   Plus,
+  RotateCcw,
+  Search,
+  ShieldCheck,
   Sun,
+  Terminal,
 } from 'lucide-react';
 import { DirectoryPickerModal } from './components/DirectoryPickerModal';
 import { InspectorPanel, type InspectorTab } from './components/InspectorPanel';
 import { MarkdownRenderer } from './components/MarkdownRenderer';
 import { PromptComposer } from './components/PromptComposer';
+import { QuickOpenModal } from './components/QuickOpenModal';
 import { Sidebar } from './components/Sidebar';
+import { StreamingShellDrawer } from './components/StreamingShellDrawer';
 import { ToolCallBlock } from './components/ToolCallBlock';
 import type {
   ChatMessage,
+  CheckpointRecord,
   DecomposedStep,
+  DiffReviewState,
+  EditorTab,
   EngineStatus,
   EngineTrace,
   ExecutionMode,
@@ -33,9 +46,14 @@ import type {
   ShellHistoryEntry,
   ToolCallEvent,
   ToolName,
+  WorkbenchLayoutMode,
   WorkspaceFileNode,
   WorkspaceTemplate,
 } from './types/pi';
+
+const MonacoWorkbench = lazy(() =>
+  import('./components/MonacoWorkbench').then((m) => ({ default: m.MonacoWorkbench }))
+);
 
 const ALL_TOOLS: ToolName[] = ['read', 'write', 'edit', 'bash', 'grep', 'find', 'ls'];
 const COMPACT_TOOLS: ToolName[] = ['read', 'write', 'edit', 'bash'];
@@ -52,6 +70,56 @@ const DEFAULT_MODEL_SETTINGS: ModelSettings = {
   piSlimMode: true,
   contextBudget: 0,
 };
+
+function detectLanguage(filePath: string): string {
+  const ext = filePath.split('.').pop()?.toLowerCase() ?? '';
+  switch (ext) {
+    case 'ts':
+    case 'tsx':
+      return 'typescript';
+    case 'js':
+    case 'jsx':
+    case 'mjs':
+    case 'cjs':
+      return 'javascript';
+    case 'py':
+      return 'python';
+    case 'json':
+      return 'json';
+    case 'md':
+    case 'markdown':
+      return 'markdown';
+    case 'css':
+    case 'scss':
+      return 'css';
+    case 'html':
+    case 'htm':
+      return 'html';
+    case 'sh':
+    case 'bash':
+    case 'zsh':
+      return 'shell';
+    case 'yml':
+    case 'yaml':
+      return 'yaml';
+    case 'sql':
+      return 'sql';
+    case 'go':
+      return 'go';
+    case 'rs':
+      return 'rust';
+    case 'java':
+      return 'java';
+    case 'c':
+    case 'cpp':
+    case 'cc':
+    case 'h':
+    case 'hpp':
+      return 'cpp';
+    default:
+      return 'plaintext';
+  }
+}
 
 function loadSavedModelSettings(): ModelSettings {
   try {
@@ -257,12 +325,12 @@ function EngineTraceStrip({ trace, model }: { trace: EngineTrace; model?: string
             <ChevronRight className="w-3 h-3 shrink-0" />
           )}
           <span className="text-emerald-700 dark:text-emerald-400 font-medium">
-            经由本地 pi CLI
+            {trace.pooled ? 'Pi 长驻会话池' : '经由本地 pi CLI'}
           </span>
           {trace.subRunsCount && trace.subRunsCount > 1 && (
             <>
               <span aria-hidden="true">·</span>
-              <span>拆解 {trace.subRunsCount} 步调用</span>
+              <span>拆解 {trace.subRunsCount} 步</span>
             </>
           )}
           {trace.pid && (
@@ -280,7 +348,7 @@ function EngineTraceStrip({ trace, model }: { trace: EngineTrace; model?: string
         </span>
         <span className="shrink-0 text-[11px] opacity-70 tabular-nums">
           {trace.rpcEvents && trace.rpcEvents.length > 0
-            ? `${trace.rpcEvents.length} 步 RPC 事件`
+            ? `${trace.rpcEvents.length} 步 RPC`
             : 'RPC 链路'}
         </span>
       </button>
@@ -317,6 +385,8 @@ function EngineTraceStrip({ trace, model }: { trace: EngineTrace; model?: string
   );
 }
 
+type RightDrawerTab = 'chat' | InspectorTab;
+
 export default function App() {
   const [isDark, setIsDark] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
@@ -329,26 +399,28 @@ export default function App() {
   }, [isDark]);
 
   const [showSidebar, setShowSidebar] = useState(true);
-  const [showInspector, setShowInspector] = useState(true);
-  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('file');
+  const [layoutMode, setLayoutMode] = useState<WorkbenchLayoutMode>('split');
+  const [rightTab, setRightTab] = useState<RightDrawerTab>('chat');
+  const [showTerminal, setShowTerminal] = useState(false);
+  const [showQuickOpen, setShowQuickOpen] = useState(false);
 
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem('pi_sidebar_width'));
-      if (Number.isFinite(saved) && saved >= 180 && saved <= 520) return saved;
+      if (Number.isFinite(saved) && saved >= 180 && saved <= 480) return saved;
     } catch {
       // ignore
     }
-    return 256;
+    return 248;
   });
-  const [inspectorWidth, setInspectorWidth] = useState<number>(() => {
+  const [agentWidth, setAgentWidth] = useState<number>(() => {
     try {
-      const saved = Number(localStorage.getItem('pi_inspector_width'));
-      if (Number.isFinite(saved) && saved >= 300 && saved <= 820) return saved;
+      const saved = Number(localStorage.getItem('pi_agent_width'));
+      if (Number.isFinite(saved) && saved >= 340 && saved <= 860) return saved;
     } catch {
       // ignore
     }
-    return 460;
+    return 480;
   });
   const [resizingSide, setResizingSide] = useState<'left' | 'right' | null>(null);
   const resizeCleanupRef = useRef<(() => void) | null>(null);
@@ -366,7 +438,7 @@ export default function App() {
       resizeCleanupRef.current?.();
 
       const startX = e.clientX;
-      const startWidth = side === 'left' ? sidebarWidth : inspectorWidth;
+      const startWidth = side === 'left' ? sidebarWidth : agentWidth;
       let latestWidth = startWidth;
 
       setResizingSide(side);
@@ -376,11 +448,11 @@ export default function App() {
       document.body.style.userSelect = 'none';
 
       const onMove = (ev: PointerEvent) => {
-        const minCenter = 280;
+        const minCenter = 300;
         if (side === 'left') {
           const maxAllowed = Math.max(
-            220,
-            Math.min(520, window.innerWidth - (showInspector ? inspectorWidth : 0) - minCenter)
+            200,
+            Math.min(480, window.innerWidth - (layoutMode === 'split' ? agentWidth : 0) - minCenter)
           );
           latestWidth = Math.round(
             Math.min(maxAllowed, Math.max(180, startWidth + (ev.clientX - startX)))
@@ -388,13 +460,13 @@ export default function App() {
           setSidebarWidth(latestWidth);
         } else {
           const maxAllowed = Math.max(
-            320,
-            Math.min(820, window.innerWidth - (showSidebar ? sidebarWidth : 0) - minCenter)
+            340,
+            Math.min(860, window.innerWidth - (showSidebar ? sidebarWidth : 0) - minCenter)
           );
           latestWidth = Math.round(
-            Math.min(maxAllowed, Math.max(300, startWidth + (startX - ev.clientX)))
+            Math.min(maxAllowed, Math.max(340, startWidth + (startX - ev.clientX)))
           );
-          setInspectorWidth(latestWidth);
+          setAgentWidth(latestWidth);
         }
       };
 
@@ -411,7 +483,7 @@ export default function App() {
       const onUp = () => {
         try {
           localStorage.setItem(
-            side === 'left' ? 'pi_sidebar_width' : 'pi_inspector_width',
+            side === 'left' ? 'pi_sidebar_width' : 'pi_agent_width',
             String(latestWidth)
           );
         } catch {
@@ -425,18 +497,18 @@ export default function App() {
       window.addEventListener('pointerup', onUp);
       window.addEventListener('pointercancel', onUp);
     },
-    [inspectorWidth, showInspector, showSidebar, sidebarWidth]
+    [agentWidth, layoutMode, showSidebar, sidebarWidth]
   );
 
   const resetPanelWidth = useCallback((side: 'left' | 'right') => {
-    const def = side === 'left' ? 256 : 460;
+    const def = side === 'left' ? 248 : 480;
     if (side === 'left') {
       setSidebarWidth(def);
     } else {
-      setInspectorWidth(def);
+      setAgentWidth(def);
     }
     try {
-      localStorage.setItem(side === 'left' ? 'pi_sidebar_width' : 'pi_inspector_width', String(def));
+      localStorage.setItem(side === 'left' ? 'pi_sidebar_width' : 'pi_agent_width', String(def));
     } catch {
       // ignore
     }
@@ -468,12 +540,17 @@ export default function App() {
 
   const [fileTree, setFileTree] = useState<WorkspaceFileNode[]>([]);
   const [workspaceFiles, setWorkspaceFiles] = useState<string[]>([]);
-  const [activeFilePath, setActiveFilePath] = useState<string | null>(null);
-  const [activeFileContent, setActiveFileContent] = useState('');
-  const [activeFileMeta, setActiveFileMeta] = useState<{ totalLines: number; size: number } | null>(
-    null
-  );
-  const [fileLoading, setFileLoading] = useState(false);
+
+  // Multi-tab Monaco Editor State
+  const [openTabs, setOpenTabs] = useState<EditorTab[]>([]);
+  const [activeTabPath, setActiveTabPath] = useState<string | null>(null);
+  const openTabsRef = useRef<EditorTab[]>([]);
+  openTabsRef.current = openTabs;
+
+  // Visual Diff Review & Checkpoint Rollback State
+  const [diffReview, setDiffReview] = useState<DiffReviewState | null>(null);
+  const [activeDiffCheckpoint, setActiveDiffCheckpoint] = useState<CheckpointRecord | null>(null);
+  const [rollingBack, setRollingBack] = useState(false);
 
   const [input, setInput] = useState('');
   const [attachedFiles, setAttachedFiles] = useState<string[]>([]);
@@ -481,12 +558,20 @@ export default function App() {
   const [isStreaming, setIsStreaming] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
+  // Streaming Shell Drawer State
   const [shellHistory, setShellHistory] = useState<ShellHistoryEntry[]>([]);
-  const [shellRunning, setShellRunning] = useState(false);
+  const [runningShellRunId, setRunningShellRunId] = useState<string | null>(null);
+  const shellEventSourceRef = useRef<EventSource | null>(null);
 
   const activeRunIdRef = useRef<string | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    return () => {
+      shellEventSourceRef.current?.close();
+    };
+  }, []);
 
   const handleChangeModelSettings = useCallback((patch: Partial<ModelSettings>) => {
     setModelSettings((prev) => {
@@ -533,31 +618,92 @@ export default function App() {
     }
   }, []);
 
-  const openFile = useCallback(async (relPath: string, openPanel = true) => {
-    setActiveFilePath(relPath);
-    if (openPanel) {
-      setShowInspector(true);
-      setInspectorTab('file');
-    }
-    setFileLoading(true);
-    try {
-      const res = await fetch(`/api/workspace/file?path=${encodeURIComponent(relPath)}`);
-      if (res.ok) {
-        const data = (await res.json()) as {
-          content: string;
-          totalLines: number;
-          size: number;
-        };
-        setActiveFileContent(data.content);
-        setActiveFileMeta({ totalLines: data.totalLines, size: data.size });
+  const openFile = useCallback(
+    async (relPath: string, options?: { line?: number; focusEditor?: boolean }) => {
+      if (options?.focusEditor !== false) {
+        setDiffReview(null);
+        setActiveDiffCheckpoint(null);
+        setLayoutMode((prev) => (prev === 'chat' ? 'split' : prev));
       }
-    } finally {
-      setFileLoading(false);
+
+      const existing = openTabsRef.current.find((t) => t.path === relPath);
+      setActiveTabPath(relPath);
+
+      if (existing) {
+        if (options?.line) {
+          setOpenTabs((prev) =>
+            prev.map((t) => (t.path === relPath ? { ...t, revealLine: options.line } : t))
+          );
+        }
+        return;
+      }
+
+      const language = detectLanguage(relPath);
+      setOpenTabs((prev) => [
+        ...prev,
+        {
+          path: relPath,
+          content: '',
+          savedContent: '',
+          language,
+          loading: true,
+          revealLine: options?.line,
+        },
+      ]);
+
+      try {
+        const res = await fetch(`/api/workspace/file?path=${encodeURIComponent(relPath)}`);
+        if (res.ok) {
+          const data = (await res.json()) as { content: string };
+          setOpenTabs((prev) =>
+            prev.map((t) =>
+              t.path === relPath
+                ? {
+                    ...t,
+                    content: data.content,
+                    savedContent: data.content,
+                    loading: false,
+                    revealLine: options?.line ?? t.revealLine,
+                  }
+                : t
+            )
+          );
+        } else {
+          setOpenTabs((prev) => prev.filter((t) => t.path !== relPath));
+        }
+      } catch {
+        setOpenTabs((prev) => prev.filter((t) => t.path !== relPath));
+      }
+    },
+    []
+  );
+
+  const reloadCleanOpenTabs = useCallback(async () => {
+    const cleanPaths = openTabsRef.current
+      .filter((t) => t.content === t.savedContent && !t.loading)
+      .map((t) => t.path);
+
+    for (const relPath of cleanPaths) {
+      try {
+        const res = await fetch(`/api/workspace/file?path=${encodeURIComponent(relPath)}`);
+        if (res.ok) {
+          const data = (await res.json()) as { content: string };
+          setOpenTabs((prev) =>
+            prev.map((t) =>
+              t.path === relPath && t.content === t.savedContent
+                ? { ...t, content: data.content, savedContent: data.content }
+                : t
+            )
+          );
+        }
+      } catch {
+        // ignore missing or deleted file
+      }
     }
   }, []);
 
   const refreshWorkspaceTree = useCallback(
-    async (keepOpenPath?: string | null) => {
+    async (preferPath?: string | null) => {
       try {
         const res = await fetch('/api/workspace/tree');
         if (res.ok) {
@@ -567,24 +713,30 @@ export default function App() {
             tree: WorkspaceFileNode[];
             files: string[];
           };
-          if (data.workspaceRoot) {
-            setWorkspaceRoot(data.workspaceRoot);
-          }
+          if (data.workspaceRoot) setWorkspaceRoot(data.workspaceRoot);
           if (typeof data.isDefaultWorkspace === 'boolean') {
             setIsDefaultWorkspace(data.isDefaultWorkspace);
           }
           setFileTree(data.tree || []);
-          setWorkspaceFiles(data.files || []);
-          const target = keepOpenPath ?? activeFilePath;
-          if (target && data.files.includes(target)) {
-            await openFile(target, false);
-          } else if (!target && data.files.length > 0) {
+          const files = data.files || [];
+          setWorkspaceFiles(files);
+
+          // Prune tabs for files deleted on disk (unless dirty)
+          setOpenTabs((prev) =>
+            prev.filter((t) => files.includes(t.path) || t.content !== t.savedContent)
+          );
+
+          await reloadCleanOpenTabs();
+
+          if (preferPath && files.includes(preferPath)) {
+            await openFile(preferPath, { focusEditor: false });
+          } else if (openTabsRef.current.length === 0 && files.length > 0) {
             const preferred =
-              data.files.find((f) => f === 'src/math.mjs') ||
-              data.files.find((f) => f === 'README.md') ||
-              data.files[0];
+              files.find((f) => f === 'src/math.mjs') ||
+              files.find((f) => f === 'README.md') ||
+              files[0];
             if (preferred) {
-              await openFile(preferred, false);
+              await openFile(preferred, { focusEditor: false });
             }
           }
         }
@@ -592,7 +744,7 @@ export default function App() {
         // ignore
       }
     },
-    [activeFilePath, openFile]
+    [openFile, reloadCleanOpenTabs]
   );
 
   useEffect(() => {
@@ -626,28 +778,32 @@ export default function App() {
   const handleAbort = useCallback(async () => {
     const runId = activeRunIdRef.current;
     abortControllerRef.current?.abort();
-    if (runId) {
-      try {
-        await fetch('/api/agent/abort', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ runId }),
-        });
-      } catch {
-        // ignore
-      }
+    try {
+      await fetch('/api/agent/abort', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ runId, sessionId: activeSession.id }),
+      });
+    } catch {
+      // ignore
     }
-  }, []);
+  }, [activeSession.id]);
 
+  // Global keyboard shortcuts: Esc (abort stream) + Cmd/Ctrl+P (Quick Open)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && isStreaming) {
-        handleAbort();
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'p') {
+        e.preventDefault();
+        setShowQuickOpen((v) => !v);
+        return;
+      }
+      if (e.key === 'Escape' && isStreaming && !showQuickOpen) {
+        void handleAbort();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [isStreaming, handleAbort]);
+  }, [handleAbort, isStreaming, showQuickOpen]);
 
   const runAgentTurn = useCallback(
     async (sessionSnapshot: SessionRecord, overrideSettings?: ModelSettings) => {
@@ -700,6 +856,7 @@ export default function App() {
           signal: controller.signal,
           body: JSON.stringify({
             runId,
+            sessionId: sessionSnapshot.id,
             engine: effectiveSettings.engine,
             executionMode:
               effectiveSettings.executionMode ??
@@ -796,7 +953,13 @@ export default function App() {
                 ),
               }));
             } else if (eventName === 'workspace_changed') {
-              refreshWorkspaceTree();
+              void refreshWorkspaceTree();
+            } else if (eventName === 'checkpoint') {
+              const checkpoint = payload.checkpoint as CheckpointRecord | undefined;
+              if (checkpoint && checkpoint.changedFiles.length > 0) {
+                updateAssistant((m) => ({ ...m, checkpoint }));
+                void refreshWorkspaceTree();
+              }
             } else if (eventName === 'plan_update') {
               const planSteps = (payload.steps ?? []) as DecomposedStep[];
               updateAssistant((m) => ({ ...m, planSteps }));
@@ -859,6 +1022,7 @@ export default function App() {
 
       setInput('');
       setAttachedFiles([]);
+      setRightTab('chat');
       setActiveSession(nextSession);
       await runAgentTurn(nextSession);
     },
@@ -868,6 +1032,48 @@ export default function App() {
   const handleSteer = useCallback(async () => {
     const steerText = input.trim();
     if (!steerText && attachedFiles.length === 0) return;
+
+    const effectiveMode: ExecutionMode =
+      modelSettings.executionMode ?? (modelSettings.engine === 'gemini' ? 'single' : 'decomposed');
+
+    // Attempt true in-place RPC steer when running in pooled Pi RPC single-turn mode
+    if (isStreaming && modelSettings.engine === 'pi-rpc' && effectiveMode === 'single' && steerText) {
+      try {
+        const res = await fetch('/api/agent/steer', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionId: activeSession.id, message: steerText }),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { steeredInPlace?: boolean };
+          if (data.steeredInPlace) {
+            const steerNote: ChatMessage = {
+              id: `msg_${Date.now()}_steer_live`,
+              role: 'user',
+              content: `[实时引导] ${steerText}`,
+              attachedFiles: attachedFiles.length > 0 ? [...attachedFiles] : undefined,
+              timestamp: Date.now(),
+            };
+            setInput('');
+            setAttachedFiles([]);
+            setActiveSession((prev) => {
+              const msgs = [...prev.messages];
+              const last = msgs[msgs.length - 1];
+              if (last && last.role === 'assistant') {
+                msgs.splice(msgs.length - 1, 0, steerNote);
+              } else {
+                msgs.push(steerNote);
+              }
+              return { ...prev, updatedAt: Date.now(), messages: msgs };
+            });
+            return;
+          }
+        }
+      } catch {
+        // fall through to abort + resend
+      }
+    }
+
     await handleAbort();
     setTimeout(() => {
       const userMsg: ChatMessage = {
@@ -889,7 +1095,16 @@ export default function App() {
         return next;
       });
     }, 120);
-  }, [attachedFiles, handleAbort, input, runAgentTurn]);
+  }, [
+    activeSession.id,
+    attachedFiles,
+    handleAbort,
+    input,
+    isStreaming,
+    modelSettings.engine,
+    modelSettings.executionMode,
+    runAgentTurn,
+  ]);
 
   const handleNewSession = useCallback(() => {
     if (isStreaming) {
@@ -898,6 +1113,7 @@ export default function App() {
     setActiveSession(createEmptySession(modelSettings));
     setAttachedFiles([]);
     setErrorBanner(null);
+    setRightTab('chat');
   }, [handleAbort, isStreaming, modelSettings]);
 
   const handleSelectSession = useCallback(
@@ -910,6 +1126,7 @@ export default function App() {
         const data = (await res.json()) as { session: SessionRecord };
         setActiveSession(data.session);
         setErrorBanner(null);
+        setRightTab('chat');
       }
     },
     [handleAbort, isStreaming]
@@ -937,8 +1154,8 @@ export default function App() {
           setActiveSession((prev) => ({ ...prev, messages: [], updatedAt: Date.now() }));
           break;
         case '/model':
-          setShowInspector(true);
-          setInspectorTab('model');
+          setLayoutMode((prev) => (prev === 'editor' ? 'split' : prev));
+          setRightTab('model');
           break;
         case '/readonly':
           setActiveSession((prev) => ({ ...prev, enabledTools: [...READONLY_TOOLS] }));
@@ -959,7 +1176,22 @@ export default function App() {
 
   const handleAttachFile = useCallback((path: string) => {
     setAttachedFiles((prev) => (prev.includes(path) ? prev : [...prev, path]));
+    setRightTab('chat');
+    setLayoutMode((prev) => (prev === 'editor' ? 'split' : prev));
   }, []);
+
+  const handleReferenceSelection = useCallback(
+    (path: string, startLine: number, endLine: number, snippet: string) => {
+      setAttachedFiles((prev) => (prev.includes(path) ? prev : [...prev, path]));
+      const lineRef = `@${path}#L${startLine}-L${endLine}`;
+      const trimmedSnippet = snippet.split('\n').slice(0, 20).join('\n');
+      const block = `${lineRef}\n\`\`\`\n${trimmedSnippet}\n\`\`\`\n`;
+      setInput((prev) => (prev.trim() ? `${prev.trimEnd()}\n${block}` : block));
+      setRightTab('chat');
+      setLayoutMode((prev) => (prev === 'editor' ? 'split' : prev));
+    },
+    []
+  );
 
   const handleCreateFile = useCallback(
     async (path: string, type: 'file' | 'directory') => {
@@ -968,9 +1200,9 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ path, type, content: '' }),
       });
-      await refreshWorkspaceTree(path);
+      await refreshWorkspaceTree(type === 'file' ? path : undefined);
       if (type === 'file') {
-        await openFile(path, true);
+        await openFile(path, { focusEditor: true });
       }
     },
     [openFile, refreshWorkspaceTree]
@@ -981,27 +1213,120 @@ export default function App() {
       await fetch(`/api/workspace/file?path=${encodeURIComponent(path)}`, {
         method: 'DELETE',
       });
-      if (activeFilePath === path) {
-        setActiveFilePath(null);
-        setActiveFileContent('');
-        setActiveFileMeta(null);
-      }
+      setOpenTabs((prev) => {
+        const next = prev.filter((t) => t.path !== path);
+        if (activeTabPath === path) {
+          setActiveTabPath(next[next.length - 1]?.path ?? null);
+        }
+        return next;
+      });
       await refreshWorkspaceTree();
     },
-    [activeFilePath, refreshWorkspaceTree]
+    [activeTabPath, refreshWorkspaceTree]
   );
 
-  const handleSaveFile = useCallback(
-    async (path: string, content: string) => {
-      await fetch('/api/workspace/file', {
+  const handleChangeTabContent = useCallback((path: string, value: string) => {
+    setOpenTabs((prev) => prev.map((t) => (t.path === path ? { ...t, content: value } : t)));
+  }, []);
+
+  const handleSaveTab = useCallback(
+    async (path: string) => {
+      const tab = openTabsRef.current.find((t) => t.path === path);
+      if (!tab) return;
+      const res = await fetch('/api/workspace/file', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ path, content }),
+        body: JSON.stringify({ path, content: tab.content }),
       });
-      await openFile(path, false);
-      await refreshWorkspaceTree(path);
+      if (res.ok) {
+        setOpenTabs((prev) =>
+          prev.map((t) => (t.path === path ? { ...t, savedContent: tab.content } : t))
+        );
+        await refreshWorkspaceTree();
+      }
     },
-    [openFile, refreshWorkspaceTree]
+    [refreshWorkspaceTree]
+  );
+
+  const handleCloseTab = useCallback(
+    (path: string) => {
+      setOpenTabs((prev) => {
+        const idx = prev.findIndex((t) => t.path === path);
+        const next = prev.filter((t) => t.path !== path);
+        if (activeTabPath === path) {
+          const fallback = next[Math.min(idx, next.length - 1)]?.path ?? null;
+          setActiveTabPath(fallback);
+        }
+        return next;
+      });
+    },
+    [activeTabPath]
+  );
+
+  const handleCloseOtherTabs = useCallback((keepPath: string) => {
+    setOpenTabs((prev) => prev.filter((t) => t.path === keepPath));
+    setActiveTabPath(keepPath);
+  }, []);
+
+  const handleOpenDiffForCheckpoint = useCallback(
+    (checkpoint: CheckpointRecord, filePath?: string) => {
+      const target =
+        (filePath
+          ? checkpoint.changedFiles.find((f) => f.path === filePath)
+          : checkpoint.changedFiles[0]) ?? checkpoint.changedFiles[0];
+      if (!target) return;
+      setActiveDiffCheckpoint(checkpoint);
+      setDiffReview({
+        checkpointId: checkpoint.id,
+        path: target.path,
+        originalContent: target.beforeContent,
+        modifiedContent: target.afterContent,
+        label: checkpoint.label,
+      });
+      setLayoutMode((prev) => (prev === 'chat' ? 'split' : prev));
+    },
+    []
+  );
+
+  const handleRollbackCheckpoint = useCallback(
+    async (checkpointId: string, filePath?: string) => {
+      setRollingBack(true);
+      try {
+        const res = await fetch('/api/checkpoints/rollback', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ checkpointId, path: filePath }),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          checkpoint?: CheckpointRecord;
+          restoredPaths?: string[];
+          error?: string;
+        };
+        if (!res.ok || !data.ok) {
+          setErrorBanner(data.error || '回滚检查点失败');
+          return;
+        }
+        if (data.checkpoint) {
+          setActiveSession((prev) => ({
+            ...prev,
+            messages: prev.messages.map((m) =>
+              m.checkpoint?.id === checkpointId ? { ...m, checkpoint: data.checkpoint } : m
+            ),
+          }));
+          if (!filePath || data.checkpoint.rolledBack) {
+            setDiffReview(null);
+            setActiveDiffCheckpoint(null);
+          } else {
+            setActiveDiffCheckpoint(data.checkpoint);
+          }
+        }
+        await refreshWorkspaceTree();
+      } finally {
+        setRollingBack(false);
+      }
+    },
+    [refreshWorkspaceTree]
   );
 
   const handleResetWorkspace = useCallback(
@@ -1016,9 +1341,10 @@ export default function App() {
         setErrorBanner(errData.error || '无法重置当前工作区');
         return;
       }
-      setActiveFilePath(null);
-      setActiveFileContent('');
-      setActiveFileMeta(null);
+      setOpenTabs([]);
+      setActiveTabPath(null);
+      setDiffReview(null);
+      setActiveDiffCheckpoint(null);
       await refreshWorkspaceTree(null);
     },
     [refreshWorkspaceTree]
@@ -1051,9 +1377,10 @@ export default function App() {
         setFileTree(data.tree || []);
         setWorkspaceFiles(nextFiles);
         setAttachedFiles([]);
-        setActiveFilePath(null);
-        setActiveFileContent('');
-        setActiveFileMeta(null);
+        setOpenTabs([]);
+        setActiveTabPath(null);
+        setDiffReview(null);
+        setActiveDiffCheckpoint(null);
         setErrorBanner(null);
 
         setRecentWorkspaces((prev) => {
@@ -1072,7 +1399,7 @@ export default function App() {
             nextFiles.find((f) => f === 'package.json') ||
             nextFiles[0];
           if (preferred) {
-            await openFile(preferred, false);
+            await openFile(preferred, { focusEditor: false });
           }
         }
         return null;
@@ -1083,41 +1410,136 @@ export default function App() {
     [openFile]
   );
 
-  const handleRunShell = useCallback(
+  const handleStartShell = useCallback(
     async (command: string) => {
-      setShellRunning(true);
-      try {
-        const res = await fetch('/api/shell', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ command }),
-        });
-        const data = (await res.json()) as {
-          stdout?: string;
-          stderr?: string;
-          exitCode?: number | null;
-          durationMs?: number;
-          error?: string;
-        };
+      if (runningShellRunId) return;
+      setShowTerminal(true);
+      setLayoutMode((prev) => (prev === 'chat' ? 'split' : prev));
+
+      const res = await fetch('/api/shell/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command }),
+      });
+      if (!res.ok) {
+        const err = (await res.json()) as { error?: string };
         setShellHistory((prev) => [
           ...prev,
           {
             id: `sh_${Date.now()}`,
             command,
-            stdout: data.stdout ?? '',
-            stderr: data.stderr ?? data.error ?? '',
-            exitCode: data.exitCode ?? null,
-            durationMs: data.durationMs ?? 0,
+            stdout: '',
+            stderr: err.error || '启动命令失败',
+            exitCode: 1,
+            status: 'error',
+            durationMs: 0,
             timestamp: Date.now(),
           },
         ]);
-        await refreshWorkspaceTree();
-      } finally {
-        setShellRunning(false);
+        return;
       }
+
+      const started = (await res.json()) as {
+        runId: string;
+        command: string;
+        startedAt: number;
+      };
+      setRunningShellRunId(started.runId);
+      setShellHistory((prev) => [
+        ...prev,
+        {
+          id: started.runId,
+          runId: started.runId,
+          command: started.command,
+          stdout: '',
+          stderr: '',
+          exitCode: null,
+          status: 'running',
+          durationMs: 0,
+          timestamp: started.startedAt,
+        },
+      ]);
+
+      shellEventSourceRef.current?.close();
+      const es = new EventSource(`/api/shell/stream/${encodeURIComponent(started.runId)}`);
+      shellEventSourceRef.current = es;
+
+      es.addEventListener('chunk', (ev) => {
+        try {
+          const data = JSON.parse((ev as MessageEvent).data) as {
+            stream: 'stdout' | 'stderr';
+            text: string;
+          };
+          if (!data.text) return;
+          setShellHistory((prev) =>
+            prev.map((item) => {
+              if (item.runId !== started.runId) return item;
+              return data.stream === 'stderr'
+                ? { ...item, stderr: item.stderr + data.text }
+                : { ...item, stdout: item.stdout + data.text };
+            })
+          );
+        } catch {
+          // ignore
+        }
+      });
+
+      es.addEventListener('done', (ev) => {
+        try {
+          const data = JSON.parse((ev as MessageEvent).data) as {
+            status: ShellHistoryEntry['status'];
+            exitCode: number | null;
+            durationMs: number;
+          };
+          setShellHistory((prev) =>
+            prev.map((item) =>
+              item.runId === started.runId
+                ? {
+                    ...item,
+                    status: data.status,
+                    exitCode: data.exitCode,
+                    durationMs: data.durationMs,
+                  }
+                : item
+            )
+          );
+        } finally {
+          es.close();
+          if (shellEventSourceRef.current === es) {
+            shellEventSourceRef.current = null;
+          }
+          setRunningShellRunId((curr) => (curr === started.runId ? null : curr));
+          void refreshWorkspaceTree();
+        }
+      });
+
+      es.onerror = () => {
+        es.close();
+        if (shellEventSourceRef.current === es) {
+          shellEventSourceRef.current = null;
+        }
+        setRunningShellRunId((curr) => (curr === started.runId ? null : curr));
+      };
     },
-    [refreshWorkspaceTree]
+    [refreshWorkspaceTree, runningShellRunId]
   );
+
+  const handleAbortShell = useCallback(async (runId: string) => {
+    await fetch('/api/shell/abort', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ runId }),
+    });
+  }, []);
+
+  const handleSendShellErrorToPi = useCallback((command: string, output: string) => {
+    const clipped = output.length > 2200 ? output.slice(-2200) : output;
+    setInput(
+      `我在终端执行命令 \`${command}\` 失败了，请帮我分析原因并修复相关代码：\n\`\`\`\n${clipped.trim()}\n\`\`\``
+    );
+    setRightTab('chat');
+    setLayoutMode((prev) => (prev === 'editor' ? 'split' : prev));
+  }, []);
 
   const handleToggleTool = useCallback((tool: ToolName) => {
     setActiveSession((prev) => {
@@ -1174,7 +1596,6 @@ export default function App() {
       };
       handleChangeModelSettings(nextSettings);
 
-      // Strip trailing empty assistant placeholder(s) before retrying
       const cleanedMessages = [...activeSession.messages];
       while (
         cleanedMessages.length > 0 &&
@@ -1202,90 +1623,127 @@ export default function App() {
   return (
     <div className="h-screen w-screen flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 overflow-hidden">
       {/* Strict 3-Zone Top Navigation Bar */}
-      <header className="h-13 shrink-0 flex items-center justify-between gap-8 px-4 lg:px-6 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950">
-        <a
-          href="/"
-          onClick={(e) => {
-            e.preventDefault();
-            handleNewSession();
-          }}
-          className="font-display text-base font-bold tracking-tight text-slate-950 dark:text-white whitespace-nowrap shrink-0"
-        >
-          pi.web
-        </a>
+      <header className="h-12 shrink-0 flex items-center justify-between gap-6 px-4 lg:px-5 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950">
+        <div className="flex items-center gap-3 shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowSidebar((v) => !v)}
+            aria-label="切换资源管理器"
+            className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-900 transition-colors"
+          >
+            <PanelLeft className="w-4 h-4" />
+          </button>
+          <a
+            href="/"
+            onClick={(e) => {
+              e.preventDefault();
+              handleNewSession();
+            }}
+            className="font-display text-base font-bold tracking-tight text-slate-950 dark:text-white whitespace-nowrap shrink-0"
+          >
+            pi.web
+          </a>
+        </div>
 
-        <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600 dark:text-slate-400">
+        <nav className="hidden md:flex items-center gap-5 text-xs font-medium text-slate-600 dark:text-slate-400">
           <button
             type="button"
-            onClick={() => {
-              setShowInspector(true);
-              setInspectorTab('file');
-            }}
-            className={`py-1 transition-colors whitespace-nowrap shrink-0 border-b-2 ${
-              showInspector && inspectorTab === 'file'
+            onClick={() => setLayoutMode('split')}
+            className={`inline-flex items-center gap-1.5 py-1.5 transition-colors whitespace-nowrap shrink-0 border-b-2 ${
+              layoutMode === 'split'
                 ? 'text-slate-950 dark:text-white border-slate-900 dark:border-slate-100'
                 : 'border-transparent hover:text-slate-900 dark:hover:text-slate-200'
             }`}
           >
-            文件检查
+            <Columns2 className="w-3.5 h-3.5" />
+            <span>分屏协同</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setLayoutMode('editor')}
+            className={`inline-flex items-center gap-1.5 py-1.5 transition-colors whitespace-nowrap shrink-0 border-b-2 ${
+              layoutMode === 'editor'
+                ? 'text-slate-950 dark:text-white border-slate-900 dark:border-slate-100'
+                : 'border-transparent hover:text-slate-900 dark:hover:text-slate-200'
+            }`}
+          >
+            <FileCode2 className="w-3.5 h-3.5" />
+            <span>专注编辑</span>
           </button>
           <button
             type="button"
             onClick={() => {
-              setShowInspector(true);
-              setInspectorTab('shell');
+              setLayoutMode('chat');
+              setRightTab('chat');
             }}
-            className={`py-1 transition-colors whitespace-nowrap shrink-0 border-b-2 ${
-              showInspector && inspectorTab === 'shell'
+            className={`inline-flex items-center gap-1.5 py-1.5 transition-colors whitespace-nowrap shrink-0 border-b-2 ${
+              layoutMode === 'chat'
                 ? 'text-slate-950 dark:text-white border-slate-900 dark:border-slate-100'
                 : 'border-transparent hover:text-slate-900 dark:hover:text-slate-200'
             }`}
           >
-            Web 终端
+            <MessageSquare className="w-3.5 h-3.5" />
+            <span>专注对话</span>
           </button>
+
+          <span className="h-3.5 w-px bg-slate-200 dark:bg-slate-800" aria-hidden="true" />
+
+          <button
+            type="button"
+            onClick={() => setShowQuickOpen(true)}
+            className="inline-flex items-center gap-1.5 py-1.5 hover:text-slate-900 dark:hover:text-slate-200 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Search className="w-3.5 h-3.5" />
+            <span>快速打开</span>
+            <kbd className="font-mono text-[10px] opacity-70">⌘P</kbd>
+          </button>
+
           <button
             type="button"
             onClick={() => {
-              setShowInspector(true);
-              setInspectorTab('model');
+              setShowTerminal((v) => !v);
+              setLayoutMode((prev) => (prev === 'chat' ? 'split' : prev));
             }}
-            className={`py-1 transition-colors whitespace-nowrap shrink-0 border-b-2 ${
-              showInspector && inspectorTab === 'model'
-                ? 'text-slate-950 dark:text-white border-slate-900 dark:border-slate-100'
-                : 'border-transparent hover:text-slate-900 dark:hover:text-slate-200'
+            className={`inline-flex items-center gap-1.5 py-1.5 transition-colors whitespace-nowrap shrink-0 ${
+              showTerminal && layoutMode !== 'chat'
+                ? 'text-slate-950 dark:text-white'
+                : 'hover:text-slate-900 dark:hover:text-slate-200'
             }`}
           >
-            模型设置
+            <Terminal className="w-3.5 h-3.5" />
+            <span>{runningShellRunId ? '终端 · 运行中' : '流式终端'}</span>
           </button>
+
           <button
             type="button"
             onClick={() => {
-              setShowInspector(true);
-              setInspectorTab('tools');
+              setLayoutMode((prev) => (prev === 'editor' ? 'split' : prev));
+              setRightTab((prev) => (prev === 'model' ? 'chat' : 'model'));
             }}
-            className={`py-1 transition-colors whitespace-nowrap shrink-0 border-b-2 ${
-              showInspector && inspectorTab === 'tools'
-                ? 'text-slate-950 dark:text-white border-slate-900 dark:border-slate-100'
-                : 'border-transparent hover:text-slate-900 dark:hover:text-slate-200'
+            className={`inline-flex items-center gap-1.5 py-1.5 transition-colors whitespace-nowrap shrink-0 ${
+              rightTab !== 'chat' && layoutMode !== 'editor'
+                ? 'text-slate-950 dark:text-white'
+                : 'hover:text-slate-900 dark:hover:text-slate-200'
             }`}
           >
-            工具权限
+            <Cpu className="w-3.5 h-3.5" />
+            <span>引擎与工具</span>
           </button>
         </nav>
 
-        <div className="flex items-center gap-2.5 shrink-0">
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={() => setIsDark((d) => !d)}
             aria-label={isDark ? '切换到浅色模式' : '切换到深色模式'}
-            className="p-2 rounded-lg text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-900 transition-colors"
+            className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-900 transition-colors"
           >
             {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
           </button>
           <button
             type="button"
             onClick={handleNewSession}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-950 hover:bg-slate-800 dark:hover:bg-white transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-950 hover:bg-slate-800 dark:hover:bg-white transition-colors whitespace-nowrap shrink-0"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>新建会话</span>
@@ -1293,7 +1751,7 @@ export default function App() {
         </div>
       </header>
 
-      {/* Main 3-Pane Workspace */}
+      {/* Main Web IDE Workbench */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
         {showSidebar && (
           <>
@@ -1307,12 +1765,12 @@ export default function App() {
               isDefaultWorkspace={isDefaultWorkspace}
               onOpenDirectoryPicker={() => setShowDirPicker(true)}
               fileTree={fileTree}
-              activeFilePath={activeFilePath}
-              onOpenFile={(p) => openFile(p, true)}
+              activeFilePath={activeTabPath}
+              onOpenFile={(p, line) => void openFile(p, { line, focusEditor: true })}
               onAttachFile={handleAttachFile}
               onCreateFile={handleCreateFile}
               onDeleteFile={handleDeleteFile}
-              onRefreshTree={() => refreshWorkspaceTree()}
+              onRefreshTree={() => void refreshWorkspaceTree()}
               onResetWorkspace={handleResetWorkspace}
               width={sidebarWidth}
             />
@@ -1338,285 +1796,407 @@ export default function App() {
           </>
         )}
 
-        <main className="flex-1 flex flex-col min-w-0 bg-slate-50 dark:bg-slate-950">
-          <div className="h-10 shrink-0 flex items-center justify-between px-4 border-b border-slate-200 dark:border-slate-800 bg-white/60 dark:bg-slate-950/60 text-xs text-slate-500 dark:text-slate-400">
-            <div className="flex items-center gap-2 min-w-0">
-              <button
-                type="button"
-                onClick={() => setShowSidebar((v) => !v)}
-                aria-label="切换侧边栏"
-                className="p-1 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800 text-slate-500 hover:text-slate-900 dark:hover:text-white transition-colors"
-              >
-                <PanelLeft className="w-3.5 h-3.5" />
-              </button>
-              <span className="truncate font-medium text-slate-700 dark:text-slate-300">
-                {activeSession.title || '新会话'}
-              </span>
-              <span aria-hidden="true">·</span>
-              <button
-                type="button"
-                onClick={() => {
-                  setShowInspector(true);
-                  setInspectorTab('model');
-                }}
-                className="font-mono text-[11px] truncate hover:text-slate-900 dark:hover:text-white underline-offset-2 hover:underline"
-              >
-                {modelSettings.engine} / {modelSettings.model}
-              </button>
-            </div>
-
-            <div className="flex items-center gap-2 shrink-0">
-              {isStreaming && (
-                <span className="inline-flex items-center gap-1.5 text-amber-600 dark:text-amber-400 font-medium">
-                  <Loader2 className="w-3 h-3 animate-spin" />
-                  <span>实时执行中</span>
-                </span>
-              )}
-              <button
-                type="button"
-                onClick={() => setShowInspector((v) => !v)}
-                aria-label="切换右侧检查面板"
-                className="p-1 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800 text-slate-500 hover:text-slate-900 dark:hover:text-white transition-colors"
-              >
-                <PanelRight className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </div>
-
-          <div className="flex-1 overflow-y-auto px-4 sm:px-8 py-6">
-            <div className="max-w-3xl mx-auto space-y-6">
-              {activeSession.messages.length === 0 ? (
-                <div className="py-10 sm:py-16">
-                  <h1 className="font-display text-2xl sm:text-3xl font-semibold tracking-tight text-slate-950 dark:text-white text-balance">
-                    Pi 编码工作台
-                  </h1>
-                  <p className="mt-2.5 text-sm sm:text-[15px] text-slate-600 dark:text-slate-400 leading-relaxed max-w-2xl">
-                    支持内置 Gemini、OpenAI 兼容 / 本地 Ollama，以及直接桥接本机{' '}
-                    <span className="font-mono text-slate-800 dark:text-slate-200">
-                      pi --mode rpc
-                    </span>
-                    。可在右侧「模型设置」自由修改引擎与模型参数。
-                  </p>
-
-                  <div className="mt-7 grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    {STARTER_PROMPTS.map((item) => (
-                      <button
-                        key={item.title}
-                        type="button"
-                        onClick={() => void handleSend(item.prompt)}
-                        className="p-4 text-left rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 hover:border-slate-400 dark:hover:border-slate-600 transition-colors"
-                      >
-                        <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                          {item.title}
-                        </div>
-                        <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 leading-relaxed line-clamp-2">
-                          {item.prompt}
-                        </div>
-                      </button>
-                    ))}
-                  </div>
+        {/* Center Workbench Stage: Monaco Editor + Diff Review + Bottom Streaming Shell */}
+        {layoutMode !== 'chat' && (
+          <section className="flex-1 flex flex-col min-w-0 min-h-0 bg-white dark:bg-slate-950">
+            <Suspense
+              fallback={
+                <div className="flex-1 flex items-center justify-center text-xs text-slate-500">
+                  <Loader2 className="w-4 h-4 animate-spin mr-2" />
+                  <span>正在初始化 Monaco 编辑器...</span>
                 </div>
-              ) : (
-                activeSession.messages.map((msg) => (
-                  <div key={msg.id} className="space-y-2.5">
-                    {msg.role === 'user' ? (
-                      <div className="flex justify-end">
-                        <div className="max-w-[85%] rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3 text-sm text-slate-900 dark:text-slate-100 shadow-2xs">
-                          {msg.attachedFiles && msg.attachedFiles.length > 0 && (
-                            <div className="flex flex-wrap gap-1.5 mb-2 pb-2 border-b border-slate-100 dark:border-slate-800">
-                              {msg.attachedFiles.map((f) => (
-                                <button
-                                  key={f}
-                                  type="button"
-                                  onClick={() => openFile(f, true)}
-                                  className="inline-flex items-center gap-1 text-xs font-mono text-slate-600 dark:text-slate-300 hover:underline"
-                                >
-                                  <FileCode2 className="w-3 h-3" />
-                                  <span>{f}</span>
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                          <div className="whitespace-pre-wrap leading-relaxed">{msg.content}</div>
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="space-y-2.5">
-                        {msg.planSteps && msg.planSteps.length > 0 && (
-                          <DecomposedStepsPanel steps={msg.planSteps} />
-                        )}
+              }
+            >
+              <MonacoWorkbench
+                tabs={openTabs}
+                activeTabPath={activeTabPath}
+                isDark={isDark}
+                diffReview={diffReview}
+                activeCheckpoint={activeDiffCheckpoint}
+                rollingBack={rollingBack}
+                onSelectTab={(p) => {
+                  setDiffReview(null);
+                  setActiveDiffCheckpoint(null);
+                  setActiveTabPath(p);
+                }}
+                onCloseTab={handleCloseTab}
+                onCloseOtherTabs={handleCloseOtherTabs}
+                onChangeTabContent={handleChangeTabContent}
+                onSaveTab={handleSaveTab}
+                onAttachFile={handleAttachFile}
+                onReferenceSelection={handleReferenceSelection}
+                onOpenQuickOpen={() => setShowQuickOpen(true)}
+                onToggleTerminal={() => setShowTerminal((v) => !v)}
+                onCloseDiffReview={() => {
+                  setDiffReview(null);
+                  setActiveDiffCheckpoint(null);
+                }}
+                onSelectDiffFile={(ckpt, p) => handleOpenDiffForCheckpoint(ckpt, p)}
+                onRollbackFile={(ckptId, p) => handleRollbackCheckpoint(ckptId, p)}
+                onRollbackAll={(ckptId) => handleRollbackCheckpoint(ckptId)}
+              />
+            </Suspense>
 
-                        {msg.thinking && (
-                          <ThoughtSection
-                            thinking={msg.thinking}
-                            streaming={isStreaming && !msg.content}
-                          />
-                        )}
+            <StreamingShellDrawer
+              open={showTerminal}
+              history={shellHistory}
+              runningRunId={runningShellRunId}
+              onClose={() => setShowTerminal(false)}
+              onStartCommand={handleStartShell}
+              onAbortCommand={handleAbortShell}
+              onClearHistory={() => setShellHistory([])}
+              onSendErrorToPi={handleSendShellErrorToPi}
+            />
+          </section>
+        )}
 
-                        {msg.toolCalls && msg.toolCalls.length > 0 && (
-                          <div className="space-y-2">
-                            {msg.toolCalls.map((tc) => (
-                              <ToolCallBlock
-                                key={tc.id}
-                                toolCall={tc}
-                                onOpenFile={(p) => openFile(p, true)}
-                              />
+        {/* Right Pi Agent协同侧栏 / 对话主舞台 */}
+        {layoutMode !== 'editor' && (
+          <>
+            {layoutMode === 'split' && (
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="拖动调整右侧 Agent 栏宽度"
+                title="拖动调整宽度，双击恢复默认"
+                onPointerDown={(e) => startResize('right', e)}
+                onDoubleClick={() => resetPanelWidth('right')}
+                className={`hidden md:flex relative w-1.5 -ml-[2px] -mr-[3px] shrink-0 cursor-col-resize z-20 items-center justify-center group select-none transition-colors ${
+                  resizingSide === 'right' ? 'bg-slate-400/25 dark:bg-slate-500/25' : ''
+                }`}
+              >
+                <div
+                  className={`w-[2px] h-8 rounded-full transition-colors ${
+                    resizingSide === 'right'
+                      ? 'bg-slate-700 dark:bg-slate-200'
+                      : 'bg-transparent group-hover:bg-slate-400 dark:group-hover:bg-slate-500'
+                  }`}
+                />
+              </div>
+            )}
+
+            <main
+              style={
+                layoutMode === 'split'
+                  ? ({ '--agent-w': `${agentWidth}px` } as CSSProperties)
+                  : undefined
+              }
+              className={
+                layoutMode === 'split'
+                  ? 'w-full md:w-[var(--agent-w,480px)] shrink-0 border-l border-slate-200 dark:border-slate-800 flex flex-col min-w-0 bg-slate-50 dark:bg-slate-950'
+                  : 'flex-1 flex flex-col min-w-0 bg-slate-50 dark:bg-slate-950'
+              }
+            >
+              {/* Right Drawer Subheader & Segmented Tabs */}
+              <div className="h-9 shrink-0 flex items-center justify-between gap-2 px-3 border-b border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-slate-950/80 text-xs">
+                <div className="flex items-center gap-1 p-0.5 bg-slate-200/70 dark:bg-slate-800 rounded-md">
+                  <button
+                    type="button"
+                    onClick={() => setRightTab('chat')}
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium transition-colors ${
+                      rightTab === 'chat'
+                        ? 'bg-white dark:bg-slate-950 text-slate-950 dark:text-white shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    <MessageSquare className="w-3 h-3" />
+                    <span>Pi 协同</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRightTab('model')}
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium transition-colors ${
+                      rightTab === 'model'
+                        ? 'bg-white dark:bg-slate-950 text-slate-950 dark:text-white shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    <Cpu className="w-3 h-3" />
+                    <span>引擎</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRightTab('tools')}
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium transition-colors ${
+                      rightTab === 'tools'
+                        ? 'bg-white dark:bg-slate-950 text-slate-950 dark:text-white shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    <ShieldCheck className="w-3 h-3" />
+                    <span>工具</span>
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-2 min-w-0">
+                  {isStreaming && (
+                    <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400 font-medium whitespace-nowrap">
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                      <span>执行中</span>
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setLayoutMode((prev) => (prev === 'chat' ? 'split' : 'editor'))
+                    }
+                    title={layoutMode === 'chat' ? '切回分屏协同' : '收起对话专注编辑'}
+                    className="p-1 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800 text-slate-500 hover:text-slate-900 dark:hover:text-white transition-colors"
+                  >
+                    <PanelRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              {rightTab === 'chat' ? (
+                <>
+                  <div className="flex-1 overflow-y-auto px-4 py-5">
+                    <div className={layoutMode === 'chat' ? 'max-w-3xl mx-auto space-y-5' : 'space-y-5'}>
+                      {activeSession.messages.length === 0 ? (
+                        <div className="py-6">
+                          <h1 className="font-display text-xl sm:text-2xl font-semibold tracking-tight text-slate-950 dark:text-white text-balance">
+                            Pi Web IDE Agent
+                          </h1>
+                          <p className="mt-2 text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+                            已接入 Monaco 多标签编辑、SSE 流式终端、长驻{' '}
+                            <span className="font-mono text-slate-800 dark:text-slate-200">
+                              pi --mode rpc
+                            </span>{' '}
+                            会话池与自动变更检查点回滚。
+                          </p>
+
+                          <div className="mt-5 grid grid-cols-1 gap-2.5">
+                            {STARTER_PROMPTS.map((item) => (
+                              <button
+                                key={item.title}
+                                type="button"
+                                onClick={() => void handleSend(item.prompt)}
+                                className="p-3 text-left rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 hover:border-slate-400 dark:hover:border-slate-600 transition-colors"
+                              >
+                                <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                                  {item.title}
+                                </div>
+                                <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 leading-relaxed line-clamp-2">
+                                  {item.prompt}
+                                </div>
+                              </button>
                             ))}
                           </div>
-                        )}
+                        </div>
+                      ) : (
+                        activeSession.messages.map((msg) => (
+                          <div key={msg.id} className="space-y-2.5">
+                            {msg.role === 'user' ? (
+                              <div className="flex justify-end">
+                                <div className="max-w-[90%] rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3.5 py-2.5 text-sm text-slate-900 dark:text-slate-100 shadow-2xs">
+                                  {msg.attachedFiles && msg.attachedFiles.length > 0 && (
+                                    <div className="flex flex-wrap gap-1.5 mb-2 pb-2 border-b border-slate-100 dark:border-slate-800">
+                                      {msg.attachedFiles.map((f) => (
+                                        <button
+                                          key={f}
+                                          type="button"
+                                          onClick={() => void openFile(f, { focusEditor: true })}
+                                          className="inline-flex items-center gap-1 text-xs font-mono text-slate-600 dark:text-slate-300 hover:underline"
+                                        >
+                                          <FileCode2 className="w-3 h-3" />
+                                          <span>{f}</span>
+                                        </button>
+                                      ))}
+                                    </div>
+                                  )}
+                                  <div className="whitespace-pre-wrap leading-relaxed text-[13px]">
+                                    {msg.content}
+                                  </div>
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="space-y-2.5">
+                                {msg.planSteps && msg.planSteps.length > 0 && (
+                                  <DecomposedStepsPanel steps={msg.planSteps} />
+                                )}
 
-                        {msg.content && <MarkdownRenderer content={msg.content} />}
+                                {msg.thinking && (
+                                  <ThoughtSection
+                                    thinking={msg.thinking}
+                                    streaming={isStreaming && !msg.content}
+                                  />
+                                )}
 
-                        {msg.aborted && (
-                          <div className="text-xs text-amber-600 dark:text-amber-400">
-                            已由用户中断当前执行
+                                {msg.toolCalls && msg.toolCalls.length > 0 && (
+                                  <div className="space-y-2">
+                                    {msg.toolCalls.map((tc) => (
+                                      <ToolCallBlock
+                                        key={tc.id}
+                                        toolCall={tc}
+                                        onOpenFile={(p) => void openFile(p, { focusEditor: true })}
+                                      />
+                                    ))}
+                                  </div>
+                                )}
+
+                                {msg.content && <MarkdownRenderer content={msg.content} />}
+
+                                {msg.checkpoint && msg.checkpoint.changedFiles.length > 0 && (
+                                  <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 text-xs">
+                                    <div className="flex items-center gap-2 min-w-0 font-mono text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
+                                      <GitCompareArrows className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                                      <span>
+                                        变更检查点 · {msg.checkpoint.changedFiles.length} 个文件
+                                        {msg.checkpoint.rolledBack ? '（已回滚）' : ''}
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center gap-1.5 shrink-0">
+                                      <button
+                                        type="button"
+                                        onClick={() => handleOpenDiffForCheckpoint(msg.checkpoint!)}
+                                        className="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium transition-colors"
+                                      >
+                                        Diff 审阅
+                                      </button>
+                                      {!msg.checkpoint.rolledBack && (
+                                        <button
+                                          type="button"
+                                          disabled={rollingBack}
+                                          onClick={() =>
+                                            void handleRollbackCheckpoint(msg.checkpoint!.id)
+                                          }
+                                          className="inline-flex items-center gap-1 px-2 py-1 rounded border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-950/70 text-[11px] font-medium transition-colors disabled:opacity-50"
+                                        >
+                                          <RotateCcw className="w-3 h-3" />
+                                          <span>一键回滚</span>
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                )}
+
+                                {msg.aborted && (
+                                  <div className="text-xs text-amber-600 dark:text-amber-400">
+                                    已由用户中断当前执行
+                                  </div>
+                                )}
+
+                                {msg.trace && (
+                                  <EngineTraceStrip trace={msg.trace} model={msg.model} />
+                                )}
+
+                                {msg.usage && (msg.usage.inputTokens || msg.usage.outputTokens) ? (
+                                  <div className="text-[11px] text-slate-400 dark:text-slate-500 font-mono tabular-nums pt-0.5">
+                                    输入 {msg.usage.inputTokens ?? 0} tokens · 输出{' '}
+                                    {msg.usage.outputTokens ?? 0} tokens
+                                  </div>
+                                ) : null}
+                              </div>
+                            )}
                           </div>
-                        )}
+                        ))
+                      )}
 
-                        {msg.trace && <EngineTraceStrip trace={msg.trace} model={msg.model} />}
-
-                        {msg.usage && (msg.usage.inputTokens || msg.usage.outputTokens) ? (
-                          <div className="text-[11px] text-slate-400 dark:text-slate-500 font-mono tabular-nums pt-1">
-                            输入 {msg.usage.inputTokens ?? 0} tokens · 输出{' '}
-                            {msg.usage.outputTokens ?? 0} tokens
+                      {errorBanner && (
+                        <div className="flex items-start gap-2.5 p-3.5 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-xs text-red-700 dark:text-red-300">
+                          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                          <div className="flex-1 min-w-0 space-y-2.5">
+                            <div className="whitespace-pre-wrap break-words leading-relaxed">
+                              {errorBanner}
+                            </div>
+                            {detectedContextLimit !== null && (
+                              <div className="flex flex-wrap items-center gap-2 pt-1.5 border-t border-red-200/70 dark:border-red-900/50">
+                                <span className="text-[11px] opacity-90">
+                                  可在当前 {detectedContextLimit} 上下文内自动适配：
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleRetryWithCompactBudget(detectedContextLimit, false)
+                                  }
+                                  className="px-2.5 py-1 rounded-md bg-red-700 text-white hover:bg-red-800 dark:bg-red-600 dark:hover:bg-red-500 text-[11px] font-medium transition-colors"
+                                >
+                                  启用 {detectedContextLimit} 精简预算并重试
+                                </button>
+                                {activeSession.enabledTools.length > 4 && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void handleRetryWithCompactBudget(detectedContextLimit, true)
+                                    }
+                                    className="px-2.5 py-1 rounded-md border border-red-300 dark:border-red-800 bg-white/80 dark:bg-slate-900/70 text-red-800 dark:text-red-200 hover:bg-white dark:hover:bg-slate-900 text-[11px] font-medium transition-colors"
+                                  >
+                                    精简为 4 工具代理并重试
+                                  </button>
+                                )}
+                              </div>
+                            )}
                           </div>
-                        ) : null}
-                      </div>
-                    )}
-                  </div>
-                ))
-              )}
+                        </div>
+                      )}
 
-              {errorBanner && (
-                <div className="flex items-start gap-2.5 p-3.5 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-xs text-red-700 dark:text-red-300">
-                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                  <div className="flex-1 min-w-0 space-y-2.5">
-                    <div className="whitespace-pre-wrap break-words leading-relaxed">
-                      {errorBanner}
+                      <div ref={messagesEndRef} />
                     </div>
-                    {detectedContextLimit !== null && (
-                      <div className="flex flex-wrap items-center gap-2 pt-1.5 border-t border-red-200/70 dark:border-red-900/50">
-                        <span className="text-[11px] opacity-90">
-                          可在当前 {detectedContextLimit} 上下文内自动适配：
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => void handleRetryWithCompactBudget(detectedContextLimit, false)}
-                          className="px-2.5 py-1 rounded-md bg-red-700 text-white hover:bg-red-800 dark:bg-red-600 dark:hover:bg-red-500 text-[11px] font-medium transition-colors"
-                        >
-                          启用 {detectedContextLimit} 精简预算并重试
-                        </button>
-                        {activeSession.enabledTools.length > 4 && (
-                          <button
-                            type="button"
-                            onClick={() => void handleRetryWithCompactBudget(detectedContextLimit, true)}
-                            className="px-2.5 py-1 rounded-md border border-red-300 dark:border-red-800 bg-white/80 dark:bg-slate-900/70 text-red-800 dark:text-red-200 hover:bg-white dark:hover:bg-slate-900 text-[11px] font-medium transition-colors"
-                          >
-                            精简为 4 工具代理并重试
-                          </button>
-                        )}
-                      </div>
-                    )}
                   </div>
-                </div>
+
+                  <div className="shrink-0 px-4 pb-3.5 pt-2 bg-gradient-to-t from-slate-50 via-slate-50 dark:from-slate-950 dark:via-slate-950 to-transparent">
+                    <div className={layoutMode === 'chat' ? 'max-w-3xl mx-auto' : ''}>
+                      <PromptComposer
+                        input={input}
+                        onChangeInput={setInput}
+                        attachedFiles={attachedFiles}
+                        onRemoveAttachedFile={(p) =>
+                          setAttachedFiles((prev) => prev.filter((item) => item !== p))
+                        }
+                        onAttachFile={handleAttachFile}
+                        workspaceFiles={workspaceFiles}
+                        isStreaming={isStreaming}
+                        onSend={handleSend}
+                        onAbort={handleAbort}
+                        onSteer={handleSteer}
+                        onRunSlashCommand={handleRunSlashCommand}
+                        engine={modelSettings.engine}
+                        model={modelSettings.model}
+                        thinkingLevel={modelSettings.thinkingLevel}
+                        onChangeThinkingLevel={(thinkingLevel) =>
+                          handleChangeModelSettings({ thinkingLevel })
+                        }
+                        executionMode={
+                          (modelSettings.executionMode ??
+                            (modelSettings.engine === 'gemini'
+                              ? 'single'
+                              : 'decomposed')) as ExecutionMode
+                        }
+                        onChangeExecutionMode={(executionMode) =>
+                          handleChangeModelSettings({ executionMode })
+                        }
+                        enabledTools={activeSession.enabledTools}
+                        onOpenModelTab={() => setRightTab('model')}
+                        onOpenToolsTab={() => setRightTab('tools')}
+                      />
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <InspectorPanel
+                  activeTab={rightTab}
+                  modelSettings={modelSettings}
+                  onChangeModelSettings={handleChangeModelSettings}
+                  engineStatus={engineStatus}
+                  onRefreshEngineStatus={refreshEngineStatus}
+                  enabledTools={activeSession.enabledTools}
+                  onToggleTool={handleToggleTool}
+                  onApplyToolPreset={handleApplyToolPreset}
+                  customInstruction={customInstruction}
+                  onChangeCustomInstruction={setCustomInstruction}
+                />
               )}
-
-              <div ref={messagesEndRef} />
-            </div>
-          </div>
-
-          <div className="shrink-0 px-4 sm:px-8 pb-4 pt-2 bg-gradient-to-t from-slate-50 via-slate-50 dark:from-slate-950 dark:via-slate-950 to-transparent">
-            <div className="max-w-3xl mx-auto">
-              <PromptComposer
-                input={input}
-                onChangeInput={setInput}
-                attachedFiles={attachedFiles}
-                onRemoveAttachedFile={(p) =>
-                  setAttachedFiles((prev) => prev.filter((item) => item !== p))
-                }
-                onAttachFile={handleAttachFile}
-                workspaceFiles={workspaceFiles}
-                isStreaming={isStreaming}
-                onSend={handleSend}
-                onAbort={handleAbort}
-                onSteer={handleSteer}
-                onRunSlashCommand={handleRunSlashCommand}
-                engine={modelSettings.engine}
-                model={modelSettings.model}
-                thinkingLevel={modelSettings.thinkingLevel}
-                onChangeThinkingLevel={(thinkingLevel) =>
-                  handleChangeModelSettings({ thinkingLevel })
-                }
-                executionMode={
-                  (modelSettings.executionMode ??
-                    (modelSettings.engine === 'gemini' ? 'single' : 'decomposed')) as ExecutionMode
-                }
-                onChangeExecutionMode={(executionMode) =>
-                  handleChangeModelSettings({ executionMode })
-                }
-                enabledTools={activeSession.enabledTools}
-                onOpenModelTab={() => {
-                  setShowInspector(true);
-                  setInspectorTab('model');
-                }}
-                onOpenToolsTab={() => {
-                  setShowInspector(true);
-                  setInspectorTab('tools');
-                }}
-              />
-            </div>
-          </div>
-        </main>
-
-        {showInspector && (
-          <>
-            <div
-              role="separator"
-              aria-orientation="vertical"
-              aria-label="拖动调整右侧面板宽度"
-              title="拖动调整宽度，双击恢复默认"
-              onPointerDown={(e) => startResize('right', e)}
-              onDoubleClick={() => resetPanelWidth('right')}
-              className={`hidden md:flex relative w-1.5 -ml-[2px] -mr-[3px] shrink-0 cursor-col-resize z-20 items-center justify-center group select-none transition-colors ${
-                resizingSide === 'right' ? 'bg-slate-400/25 dark:bg-slate-500/25' : ''
-              }`}
-            >
-              <div
-                className={`w-[2px] h-8 rounded-full transition-colors ${
-                  resizingSide === 'right'
-                    ? 'bg-slate-700 dark:bg-slate-200'
-                    : 'bg-transparent group-hover:bg-slate-400 dark:group-hover:bg-slate-500'
-                }`}
-              />
-            </div>
-            <InspectorPanel
-              activeTab={inspectorTab}
-              onChangeTab={setInspectorTab}
-              onClose={() => setShowInspector(false)}
-              filePath={activeFilePath}
-              fileContent={activeFileContent}
-              fileMeta={activeFileMeta}
-              fileLoading={fileLoading}
-              onSaveFile={handleSaveFile}
-              onAttachFile={handleAttachFile}
-              shellHistory={shellHistory}
-              shellRunning={shellRunning}
-              onRunShell={handleRunShell}
-              onClearShell={() => setShellHistory([])}
-              modelSettings={modelSettings}
-              onChangeModelSettings={handleChangeModelSettings}
-              engineStatus={engineStatus}
-              onRefreshEngineStatus={refreshEngineStatus}
-              enabledTools={activeSession.enabledTools}
-              onToggleTool={handleToggleTool}
-              onApplyToolPreset={handleApplyToolPreset}
-              customInstruction={customInstruction}
-              onChangeCustomInstruction={setCustomInstruction}
-              width={inspectorWidth}
-            />
+            </main>
           </>
         )}
       </div>
+
+      <QuickOpenModal
+        open={showQuickOpen}
+        files={workspaceFiles}
+        onClose={() => setShowQuickOpen(false)}
+        onSelectFile={(p) => void openFile(p, { focusEditor: true })}
+      />
 
       <DirectoryPickerModal
         open={showDirPicker}

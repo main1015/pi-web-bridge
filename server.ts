@@ -17,9 +17,24 @@ import {
   readWorkspaceFile,
   resolveSafePath,
   runWorkspaceBash,
+  searchWorkspaceText,
   setWorkspaceRoot,
   writeWorkspaceFile,
 } from './server/workspace.ts';
+import {
+  abortShellRun,
+  shutdownAllShellRuns,
+  startShellRun,
+  subscribeShellRun,
+} from './server/shellRunner.ts';
+import { listCheckpoints, rollbackCheckpoint } from './server/checkpoints.ts';
+import {
+  abortPiSession,
+  destroyPiSession,
+  listPiPoolEntries,
+  shutdownPiPool,
+  steerPiSession,
+} from './server/piPool.ts';
 import type {
   ChatMessage,
   EngineMode,
@@ -287,7 +302,23 @@ app.post('/api/workspace/reset', (req, res) => {
   }
 });
 
-// --- Direct Web Shell API ---
+app.get('/api/workspace/search', (req, res) => {
+  try {
+    const q = typeof req.query.q === 'string' ? req.query.q : '';
+    const isRegex = req.query.regex === 'true' || req.query.regex === '1';
+    const caseSensitive = req.query.caseSensitive === 'true' || req.query.caseSensitive === '1';
+    if (!q.trim()) {
+      res.json({ hits: [] });
+      return;
+    }
+    const hits = searchWorkspaceText(q, { isRegex, caseSensitive, maxHits: 150 });
+    res.json({ hits });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : '搜索失败' });
+  }
+});
+
+// --- Direct & Streaming Web Shell APIs ---
 app.post('/api/shell', async (req, res) => {
   try {
     const { command } = req.body as { command?: string };
@@ -300,6 +331,34 @@ app.post('/api/shell', async (req, res) => {
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Shell execution failed' });
   }
+});
+
+app.post('/api/shell/start', (req, res) => {
+  try {
+    const { command } = req.body as { command?: string };
+    if (!command || !command.trim()) {
+      res.status(400).json({ error: 'Command is required' });
+      return;
+    }
+    const run = startShellRun(command.trim());
+    res.json(run);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to start shell run' });
+  }
+});
+
+app.get('/api/shell/stream/:runId', (req, res) => {
+  subscribeShellRun(req.params.runId, res);
+});
+
+app.post('/api/shell/abort', (req, res) => {
+  const { runId } = req.body as { runId?: string };
+  if (!runId) {
+    res.status(400).json({ error: 'runId is required' });
+    return;
+  }
+  const aborted = abortShellRun(runId);
+  res.json({ ok: true, aborted });
 });
 
 // --- Session Persistence APIs ---
@@ -377,20 +436,67 @@ app.post('/api/engines/test', async (req, res) => {
   res.status(result.ok ? 200 : 400).json(result);
 });
 
+app.get('/api/engines/pool', (_req, res) => {
+  res.json({ pool: listPiPoolEntries() });
+});
+
+app.delete('/api/engines/pool/:sessionId', (req, res) => {
+  const ok = destroyPiSession(req.params.sessionId);
+  res.json({ ok });
+});
+
+app.get('/api/checkpoints', (req, res) => {
+  const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : undefined;
+  res.json({ checkpoints: listCheckpoints(sessionId) });
+});
+
+app.post('/api/checkpoints/rollback', (req, res) => {
+  try {
+    const { checkpointId, path: targetPath } = req.body as {
+      checkpointId?: string;
+      path?: string;
+    };
+    if (!checkpointId) {
+      res.status(400).json({ error: 'checkpointId is required' });
+      return;
+    }
+    const result = rollbackCheckpoint(checkpointId, targetPath);
+    const tree = buildWorkspaceTree();
+    const files = flattenWorkspaceFiles(tree);
+    res.json({ ...result, tree, files });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : '回滚失败' });
+  }
+});
+
+app.post('/api/agent/steer', (req, res) => {
+  const { sessionId, message } = req.body as { sessionId?: string; message?: string };
+  if (!sessionId || !message?.trim()) {
+    res.status(400).json({ error: 'sessionId and message are required' });
+    return;
+  }
+  const steeredInPlace = steerPiSession(sessionId, message.trim());
+  res.json({ ok: true, steeredInPlace });
+});
+
 app.post('/api/agent/abort', (req, res) => {
-  const { runId } = req.body as { runId?: string };
+  const { runId, sessionId } = req.body as { runId?: string; sessionId?: string };
+  let aborted = false;
+  if (sessionId && abortPiSession(sessionId)) {
+    aborted = true;
+  }
   if (runId && activeRuns.has(runId)) {
     activeRuns.get(runId)?.abort();
     activeRuns.delete(runId);
-    res.json({ ok: true, aborted: true });
-    return;
+    aborted = true;
   }
-  res.json({ ok: true, aborted: false });
+  res.json({ ok: true, aborted });
 });
 
 app.post('/api/agent/stream', async (req, res) => {
   const {
     runId,
+    sessionId,
     engine = 'gemini',
     executionMode,
     messages,
@@ -406,6 +512,7 @@ app.post('/api/agent/stream', async (req, res) => {
     customInstruction,
   } = req.body as {
     runId?: string;
+    sessionId?: string;
     engine?: EngineMode;
     executionMode?: ExecutionMode;
     messages?: ChatMessage[];
@@ -450,6 +557,7 @@ app.post('/api/agent/stream', async (req, res) => {
 
   try {
     await runAgentStream({
+      sessionId,
       engine,
       executionMode,
       messages,
@@ -499,11 +607,23 @@ async function startServer() {
     });
   }
 
-  app.listen(port, host, () => {
+  const server = app.listen(port, host, () => {
     const displayHost = host === '0.0.0.0' ? 'localhost' : host;
     console.log(`Pi Web 已启动: http://${displayHost}:${port} (绑定 ${host}:${port})`);
     console.log(`当前工作区: ${WORKSPACE_ROOT}`);
   });
+
+  const gracefulShutdown = () => {
+    shutdownPiPool();
+    shutdownAllShellRuns();
+    server.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 1500).unref();
+  };
+
+  process.once('SIGINT', gracefulShutdown);
+  process.once('SIGTERM', gracefulShutdown);
 }
 
 startServer();
