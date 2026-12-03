@@ -54,6 +54,9 @@ function buildMessageSearchText(msg: ChatMessage): string {
       }
     }
   }
+  if (msg.checkpoint?.changedFiles?.length) {
+    parts.push(msg.checkpoint.changedFiles.map((f) => f.path).join(' '));
+  }
   if (msg.thinking) {
     parts.push(msg.thinking.slice(0, 1200));
   }
