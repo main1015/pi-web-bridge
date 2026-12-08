@@ -283,12 +283,60 @@ export interface EditorTab {
   revealLine?: number;
 }
 
+export interface GitDiffFileEntry {
+  path: string;
+  oldPath?: string;
+  status: 'added' | 'modified' | 'deleted' | 'renamed' | 'untracked';
+  additions: number;
+  deletions: number;
+  staged?: boolean;
+}
+
+export interface GitCommitSummary {
+  hash: string;
+  shortHash: string;
+  authorName: string;
+  authorEmail: string;
+  timestamp: number;
+  refs: string[];
+  subject: string;
+  additions?: number;
+  deletions?: number;
+  fileStatus?: GitDiffFileEntry['status'];
+  filePathAtCommit?: string;
+  oldFilePathAtCommit?: string;
+}
+
+export interface GitCommitDetail extends GitCommitSummary {
+  body: string;
+  parents: string[];
+  files: GitDiffFileEntry[];
+}
+
+export interface GitStatusSnapshot {
+  isGitRepo: boolean;
+  workspaceRoot: string;
+  branch?: string;
+  headHash?: string;
+  upstream?: string;
+  ahead?: number;
+  behind?: number;
+  workingChanges: GitDiffFileEntry[];
+}
+
 export interface DiffReviewState {
+  kind?: 'checkpoint' | 'git-commit' | 'git-working' | 'git-file';
   checkpointId?: string;
+  commitHash?: string;
+  commitSubject?: string;
+  gitFiles?: GitDiffFileEntry[];
   path: string;
   originalContent: string;
   modifiedContent: string;
+  originalLabel?: string;
+  modifiedLabel?: string;
   label?: string;
+  isBinary?: boolean;
 }
 
 export interface ShellHistoryEntry {

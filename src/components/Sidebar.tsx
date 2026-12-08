@@ -7,6 +7,8 @@ import {
   Folder,
   FolderInput,
   FolderOpen,
+  GitBranch,
+  History,
   Loader2,
   MessageSquare,
   Plus,
@@ -15,14 +17,17 @@ import {
   Search,
   Trash2,
 } from 'lucide-react';
+import { GitHistorySidebar } from './GitHistorySidebar';
 import type {
+  GitCommitDetail,
+  GitDiffFileEntry,
   SessionSummary,
   WorkspaceFileNode,
   WorkspaceSearchHit,
   WorkspaceTemplate,
 } from '../types/pi';
 
-export type SidebarTab = 'files' | 'search' | 'sessions';
+export type SidebarTab = 'files' | 'search' | 'git' | 'sessions';
 
 interface SidebarProps {
   sessions: SessionSummary[];
@@ -41,6 +46,12 @@ interface SidebarProps {
   onDeleteFile: (path: string) => Promise<void>;
   onRefreshTree: () => void;
   onResetWorkspace: (template: WorkspaceTemplate) => Promise<void>;
+  gitRefreshTrigger: number;
+  activeDiffPath?: string;
+  activeDiffCommitHash?: string;
+  onOpenWorkingDiff: (file: GitDiffFileEntry) => void;
+  onOpenCommitFileDiff: (commit: GitCommitDetail, file: GitDiffFileEntry) => void;
+  onOpenFileHistory: (path: string) => void;
   width?: number;
 }
 
@@ -60,6 +71,7 @@ function FileTreeItem({
   activeFilePath,
   onOpenFile,
   onAttachFile,
+  onOpenFileHistory,
   onDeleteFile,
 }: {
   node: WorkspaceFileNode;
@@ -67,6 +79,7 @@ function FileTreeItem({
   activeFilePath: string | null;
   onOpenFile: (path: string, line?: number) => void;
   onAttachFile: (path: string) => void;
+  onOpenFileHistory: (path: string) => void;
   onDeleteFile: (path: string) => Promise<void>;
 }) {
   const [open, setOpen] = useState(false);
@@ -133,6 +146,7 @@ function FileTreeItem({
                 activeFilePath={activeFilePath}
                 onOpenFile={onOpenFile}
                 onAttachFile={onAttachFile}
+                onOpenFileHistory={onOpenFileHistory}
                 onDeleteFile={onDeleteFile}
               />
             ))}
@@ -167,6 +181,21 @@ function FileTreeItem({
       </button>
 
       <div className="hidden group-hover:flex items-center gap-0.5 shrink-0">
+        <button
+          type="button"
+          title="查看此文件 Git 历史"
+          onClick={(e) => {
+            e.stopPropagation();
+            onOpenFileHistory(node.path);
+          }}
+          className={`p-1 rounded transition-colors ${
+            isActive
+              ? 'hover:bg-slate-700 dark:hover:bg-slate-300'
+              : 'hover:bg-slate-300/70 dark:hover:bg-slate-700'
+          }`}
+        >
+          <History className="w-3 h-3" />
+        </button>
         <button
           type="button"
           title="引用到当前对话 (@)"
@@ -219,6 +248,12 @@ export function Sidebar({
   onDeleteFile,
   onRefreshTree,
   onResetWorkspace,
+  gitRefreshTrigger,
+  activeDiffPath,
+  activeDiffCommitHash,
+  onOpenWorkingDiff,
+  onOpenCommitFileDiff,
+  onOpenFileHistory,
   width,
 }: SidebarProps) {
   const [activeTab, setActiveTab] = useState<SidebarTab>('files');
@@ -273,9 +308,9 @@ export function Sidebar({
       style={width ? ({ '--sidebar-w': `${width}px` } as CSSProperties) : undefined}
       className="w-64 md:w-[var(--sidebar-w,256px)] shrink-0 border-r border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900/50 flex flex-col h-full overflow-hidden"
     >
-      {/* Segmented Sidebar Switcher: Files | Search | Sessions */}
+      {/* Segmented Sidebar Switcher: Files | Search | Git | Sessions */}
       <div className="p-2 border-b border-slate-200 dark:border-slate-800">
-        <div className="grid grid-cols-3 gap-0.5 p-0.5 rounded-lg bg-slate-200/75 dark:bg-slate-800/90 text-xs font-medium">
+        <div className="grid grid-cols-4 gap-0.5 p-0.5 rounded-lg bg-slate-200/75 dark:bg-slate-800/90 text-[11px] font-medium">
           <button
             type="button"
             onClick={() => setActiveTab('files')}
@@ -299,6 +334,18 @@ export function Sidebar({
           >
             <Search className="w-3.5 h-3.5" />
             <span>搜索</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('git')}
+            className={`inline-flex items-center justify-center gap-1 py-1.5 rounded-md transition-colors ${
+              activeTab === 'git'
+                ? 'bg-white dark:bg-slate-950 text-slate-950 dark:text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+            }`}
+          >
+            <GitBranch className="w-3.5 h-3.5" />
+            <span>Git</span>
           </button>
           <button
             type="button"
@@ -442,6 +489,7 @@ export function Sidebar({
                   activeFilePath={activeFilePath}
                   onOpenFile={onOpenFile}
                   onAttachFile={onAttachFile}
+                  onOpenFileHistory={onOpenFileHistory}
                   onDeleteFile={onDeleteFile}
                 />
               ))
@@ -539,7 +587,21 @@ export function Sidebar({
         </div>
       )}
 
-      {/* Tab 3: Session History */}
+      {/* Tab 3: Git History & Working Changes */}
+      {activeTab === 'git' && (
+        <GitHistorySidebar
+          workspaceRoot={workspaceRoot}
+          refreshTrigger={gitRefreshTrigger}
+          activeDiffPath={activeDiffPath}
+          activeDiffCommitHash={activeDiffCommitHash}
+          onOpenWorkingDiff={onOpenWorkingDiff}
+          onOpenCommitFileDiff={onOpenCommitFileDiff}
+          onOpenFile={(p) => onOpenFile(p)}
+          onOpenFileHistory={onOpenFileHistory}
+        />
+      )}
+
+      {/* Tab 4: Session History */}
       {activeTab === 'sessions' && (
         <div className="flex-1 flex flex-col min-h-0 p-3">
           <div className="flex items-center justify-between mb-2 px-1">

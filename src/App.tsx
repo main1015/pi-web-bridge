@@ -46,6 +46,9 @@ import type {
   EngineStatus,
   EngineTrace,
   ExecutionMode,
+  GitCommitDetail,
+  GitCommitSummary,
+  GitDiffFileEntry,
   ModelSettings,
   SessionRecord,
   SessionSummary,
@@ -650,10 +653,12 @@ export default function App() {
   const openTabsRef = useRef<EditorTab[]>([]);
   openTabsRef.current = openTabs;
 
-  // Visual Diff Review & Checkpoint Rollback State
+  // Visual Diff Review, Git History & Checkpoint Rollback State
   const [diffReview, setDiffReview] = useState<DiffReviewState | null>(null);
   const [activeDiffCheckpoint, setActiveDiffCheckpoint] = useState<CheckpointRecord | null>(null);
   const [rollingBack, setRollingBack] = useState(false);
+  const [fileHistoryPath, setFileHistoryPath] = useState<string | null>(null);
+  const [gitRefreshTrigger, setGitRefreshTrigger] = useState(0);
 
   const [input, setInput] = useState('');
   const [attachedFiles, setAttachedFiles] = useState<string[]>([]);
@@ -942,6 +947,7 @@ export default function App() {
               await openFile(preferred, { focusEditor: false });
             }
           }
+          setGitRefreshTrigger((n) => n + 1);
         }
       } catch {
         // ignore
@@ -1635,6 +1641,7 @@ export default function App() {
       if (!target) return;
       setActiveDiffCheckpoint(checkpoint);
       setDiffReview({
+        kind: 'checkpoint',
         checkpointId: checkpoint.id,
         path: target.path,
         originalContent: target.beforeContent,
@@ -1644,6 +1651,198 @@ export default function App() {
       setLayoutMode((prev) => (prev === 'chat' ? 'split' : prev));
     },
     []
+  );
+
+  const handleOpenWorkingDiff = useCallback(async (file: GitDiffFileEntry) => {
+    try {
+      const params = new URLSearchParams({
+        mode: 'working',
+        path: file.path,
+        staged: file.staged ? '1' : '0',
+      });
+      const res = await fetch(`/api/git/diff?${params.toString()}`);
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        setErrorBanner(err.error || '无法读取工作区 Git Diff');
+        return;
+      }
+      const data = (await res.json()) as {
+        path: string;
+        originalContent: string;
+        modifiedContent: string;
+        originalLabel: string;
+        modifiedLabel: string;
+        isBinary: boolean;
+      };
+      setActiveDiffCheckpoint(null);
+      setDiffReview({
+        kind: 'git-working',
+        gitFiles: [file],
+        path: data.path,
+        originalContent: data.originalContent,
+        modifiedContent: data.modifiedContent,
+        originalLabel: data.originalLabel,
+        modifiedLabel: data.modifiedLabel,
+        isBinary: data.isBinary,
+      });
+      setLayoutMode((prev) => (prev === 'chat' ? 'split' : prev));
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : '读取 Git Diff 失败');
+    }
+  }, []);
+
+  const handleOpenCommitFileDiff = useCallback(
+    async (commit: GitCommitDetail, file: GitDiffFileEntry) => {
+      try {
+        const params = new URLSearchParams({
+          mode: 'commit',
+          hash: commit.hash,
+          path: file.path,
+        });
+        if (file.oldPath) {
+          params.set('oldPath', file.oldPath);
+        }
+        const res = await fetch(`/api/git/diff?${params.toString()}`);
+        if (!res.ok) {
+          const err = (await res.json().catch(() => ({}))) as { error?: string };
+          setErrorBanner(err.error || '无法读取提交 Git Diff');
+          return;
+        }
+        const data = (await res.json()) as {
+          path: string;
+          originalContent: string;
+          modifiedContent: string;
+          originalLabel: string;
+          modifiedLabel: string;
+          isBinary: boolean;
+        };
+        setActiveDiffCheckpoint(null);
+        setDiffReview({
+          kind: 'git-commit',
+          commitHash: commit.hash,
+          commitSubject: commit.subject,
+          gitFiles: commit.files,
+          path: data.path,
+          originalContent: data.originalContent,
+          modifiedContent: data.modifiedContent,
+          originalLabel: data.originalLabel,
+          modifiedLabel: data.modifiedLabel,
+          isBinary: data.isBinary,
+        });
+        setLayoutMode((prev) => (prev === 'chat' ? 'split' : prev));
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : '读取 Git Diff 失败');
+      }
+    },
+    []
+  );
+
+  const handleSelectGitDiffFile = useCallback(
+    async (file: GitDiffFileEntry) => {
+      if (!diffReview) return;
+      if (diffReview.kind === 'git-working') {
+        await handleOpenWorkingDiff(file);
+        return;
+      }
+      if (!diffReview.commitHash) return;
+      try {
+        const params = new URLSearchParams({
+          mode: 'commit',
+          hash: diffReview.commitHash,
+          path: file.path,
+        });
+        if (file.oldPath) {
+          params.set('oldPath', file.oldPath);
+        }
+        const res = await fetch(`/api/git/diff?${params.toString()}`);
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          path: string;
+          originalContent: string;
+          modifiedContent: string;
+          originalLabel: string;
+          modifiedLabel: string;
+          isBinary: boolean;
+        };
+        setDiffReview((prev) =>
+          prev
+            ? {
+                ...prev,
+                path: data.path,
+                originalContent: data.originalContent,
+                modifiedContent: data.modifiedContent,
+                originalLabel: data.originalLabel,
+                modifiedLabel: data.modifiedLabel,
+                isBinary: data.isBinary,
+              }
+            : null
+        );
+      } catch {
+        // ignore
+      }
+    },
+    [diffReview, handleOpenWorkingDiff]
+  );
+
+  const handleOpenFileCommitDiff = useCallback(
+    async (
+      commit: GitCommitSummary,
+      filePath: string,
+      mode: 'commit' | 'commit-vs-working'
+    ) => {
+      const targetPath = commit.filePathAtCommit || filePath;
+      try {
+        const params = new URLSearchParams({
+          mode,
+          hash: commit.hash,
+          path: targetPath,
+        });
+        if (mode === 'commit' && commit.oldFilePathAtCommit) {
+          params.set('oldPath', commit.oldFilePathAtCommit);
+        }
+        const res = await fetch(`/api/git/diff?${params.toString()}`);
+        if (!res.ok) {
+          const err = (await res.json().catch(() => ({}))) as { error?: string };
+          setErrorBanner(err.error || '无法读取该文件历史 Diff');
+          return;
+        }
+        const data = (await res.json()) as {
+          path: string;
+          originalContent: string;
+          modifiedContent: string;
+          originalLabel: string;
+          modifiedLabel: string;
+          isBinary: boolean;
+        };
+        setActiveDiffCheckpoint(null);
+        setDiffReview({
+          kind: 'git-file',
+          commitHash: commit.hash,
+          commitSubject: commit.subject,
+          path: data.path,
+          originalContent: data.originalContent,
+          modifiedContent: data.modifiedContent,
+          originalLabel: data.originalLabel,
+          modifiedLabel: data.modifiedLabel,
+          isBinary: data.isBinary,
+        });
+        setLayoutMode((prev) => (prev === 'chat' ? 'split' : prev));
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : '读取 Git Diff 失败');
+      }
+    },
+    []
+  );
+
+  const handleOpenFileHistory = useCallback(
+    (relPath: string) => {
+      setFileHistoryPath(relPath);
+      setLayoutMode((prev) => (prev === 'chat' ? 'split' : prev));
+      if (!diffReview) {
+        void openFile(relPath, { focusEditor: true });
+      }
+    },
+    [diffReview, openFile]
   );
 
   const handleRollbackCheckpoint = useCallback(
@@ -1704,6 +1903,7 @@ export default function App() {
       setActiveTabPath(null);
       setDiffReview(null);
       setActiveDiffCheckpoint(null);
+      setFileHistoryPath(null);
       await refreshWorkspaceTree(null);
       void refreshStorageStatus();
     },
@@ -1741,7 +1941,9 @@ export default function App() {
         setActiveTabPath(null);
         setDiffReview(null);
         setActiveDiffCheckpoint(null);
+        setFileHistoryPath(null);
         setErrorBanner(null);
+        setGitRefreshTrigger((n) => n + 1);
 
         setRecentWorkspaces((prev) => {
           const updated = [nextRoot, ...prev.filter((p) => p !== nextRoot)].slice(0, 8);
@@ -2133,6 +2335,12 @@ export default function App() {
               onDeleteFile={handleDeleteFile}
               onRefreshTree={() => void refreshWorkspaceTree()}
               onResetWorkspace={handleResetWorkspace}
+              gitRefreshTrigger={gitRefreshTrigger}
+              activeDiffPath={diffReview?.path}
+              activeDiffCommitHash={diffReview?.commitHash}
+              onOpenWorkingDiff={(f) => void handleOpenWorkingDiff(f)}
+              onOpenCommitFileDiff={(c, f) => void handleOpenCommitFileDiff(c, f)}
+              onOpenFileHistory={handleOpenFileHistory}
               width={sidebarWidth}
             />
             <div
@@ -2193,8 +2401,15 @@ export default function App() {
                   setActiveDiffCheckpoint(null);
                 }}
                 onSelectDiffFile={(ckpt, p) => handleOpenDiffForCheckpoint(ckpt, p)}
+                onSelectGitDiffFile={(f) => void handleSelectGitDiffFile(f)}
+                onOpenFileFromDiff={(p) => void openFile(p, { focusEditor: true })}
                 onRollbackFile={(ckptId, p) => handleRollbackCheckpoint(ckptId, p)}
                 onRollbackAll={(ckptId) => handleRollbackCheckpoint(ckptId)}
+                fileHistoryPath={fileHistoryPath}
+                onOpenFileHistory={handleOpenFileHistory}
+                onCloseFileHistory={() => setFileHistoryPath(null)}
+                onOpenWorkingDiff={(f) => void handleOpenWorkingDiff(f)}
+                onOpenFileCommitDiff={(c, p, m) => void handleOpenFileCommitDiff(c, p, m)}
               />
             </Suspense>
 

@@ -11,7 +11,9 @@ import {
   Check,
   Columns2,
   FileCode2,
+  GitCommitHorizontal,
   GitCompareArrows,
+  History,
   Loader2,
   RotateCcw,
   Save,
@@ -20,7 +22,14 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import type { CheckpointRecord, DiffReviewState, EditorTab } from '../types/pi';
+import { FileGitHistoryDrawer } from './FileGitHistoryDrawer';
+import type {
+  CheckpointRecord,
+  DiffReviewState,
+  EditorTab,
+  GitCommitSummary,
+  GitDiffFileEntry,
+} from '../types/pi';
 
 if (typeof window !== 'undefined') {
   const globalWithMonaco = window as unknown as {
@@ -144,8 +153,19 @@ interface MonacoWorkbenchProps {
   onToggleTerminal: () => void;
   onCloseDiffReview: () => void;
   onSelectDiffFile: (checkpoint: CheckpointRecord, filePath: string) => void;
+  onSelectGitDiffFile: (file: GitDiffFileEntry) => void;
+  onOpenFileFromDiff: (path: string) => void;
   onRollbackFile: (checkpointId: string, filePath: string) => Promise<void>;
   onRollbackAll: (checkpointId: string) => Promise<void>;
+  fileHistoryPath: string | null;
+  onOpenFileHistory: (path: string) => void;
+  onCloseFileHistory: () => void;
+  onOpenWorkingDiff: (file: GitDiffFileEntry) => void;
+  onOpenFileCommitDiff: (
+    commit: GitCommitSummary,
+    filePath: string,
+    mode: 'commit' | 'commit-vs-working'
+  ) => void;
 }
 
 export function MonacoWorkbench({
@@ -166,8 +186,15 @@ export function MonacoWorkbench({
   onToggleTerminal,
   onCloseDiffReview,
   onSelectDiffFile,
+  onSelectGitDiffFile,
+  onOpenFileFromDiff,
   onRollbackFile,
   onRollbackAll,
+  fileHistoryPath,
+  onOpenFileHistory,
+  onCloseFileHistory,
+  onOpenWorkingDiff,
+  onOpenFileCommitDiff,
 }: MonacoWorkbenchProps) {
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
   const monacoRef = useRef<Monaco | null>(null);
@@ -213,19 +240,38 @@ export function MonacoWorkbench({
     return () => clearTimeout(timer);
   }, [activeTab?.path, activeTab?.revealLine]);
 
-  // Diff Review Mode
+  // Diff Review Mode (Checkpoint or Git Diff)
   if (diffReview) {
     const checkpointFiles = activeCheckpoint?.changedFiles ?? [];
     const activeDiffEntry = checkpointFiles.find((f) => f.path === diffReview.path);
+    const gitFiles = diffReview.gitFiles ?? [];
+    const activeGitEntry = gitFiles.find((f) => f.path === diffReview.path);
+    const isGitDiff = Boolean(diffReview.kind && diffReview.kind !== 'checkpoint');
+    const diffModeForHistory: 'working' | 'commit' | 'commit-vs-working' | undefined =
+      diffReview.kind === 'git-working'
+        ? 'working'
+        : diffReview.modifiedLabel === '当前工作区' && diffReview.commitHash
+        ? 'commit-vs-working'
+        : diffReview.commitHash
+        ? 'commit'
+        : undefined;
 
     return (
       <div className="flex-1 flex flex-col min-w-0 min-h-0 bg-white dark:bg-slate-950">
         {/* Diff Header */}
         <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/60 text-xs">
           <div className="flex items-center gap-2 min-w-0">
-            <GitCompareArrows className="w-4 h-4 text-slate-700 dark:text-slate-300 shrink-0" />
+            {isGitDiff ? (
+              <GitCommitHorizontal className="w-4 h-4 text-slate-700 dark:text-slate-300 shrink-0" />
+            ) : (
+              <GitCompareArrows className="w-4 h-4 text-slate-700 dark:text-slate-300 shrink-0" />
+            )}
             <span className="font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap">
-              变更 Diff 审阅
+              {diffReview.kind === 'git-working'
+                ? 'Git 工作区变更'
+                : diffReview.kind === 'git-commit' || diffReview.kind === 'git-file'
+                ? `Git 提交对比${diffReview.commitHash ? ` · ${diffReview.commitHash.slice(0, 7)}` : ''}`
+                : '变更 Diff 审阅'}
             </span>
             <span aria-hidden="true" className="text-slate-400">
               ·
@@ -233,9 +279,19 @@ export function MonacoWorkbench({
             <span className="font-mono text-slate-600 dark:text-slate-300 truncate">
               {diffReview.path}
             </span>
-            {activeDiffEntry && (
+            {diffReview.originalLabel && diffReview.modifiedLabel && (
+              <span className="hidden sm:inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-[10px] text-slate-500 dark:text-slate-400 shrink-0">
+                <span>{diffReview.originalLabel}</span>
+                <span>→</span>
+                <span className="text-slate-800 dark:text-slate-200">
+                  {diffReview.modifiedLabel}
+                </span>
+              </span>
+            )}
+            {(activeDiffEntry || activeGitEntry) && (
               <span className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400 shrink-0">
-                +{activeDiffEntry.additions} / -{activeDiffEntry.deletions}
+                +{(activeDiffEntry ?? activeGitEntry)!.additions} / -
+                {(activeDiffEntry ?? activeGitEntry)!.deletions}
               </span>
             )}
           </div>
@@ -249,6 +305,35 @@ export function MonacoWorkbench({
               <Columns2 className="w-3 h-3" />
               <span>{inlineDiff ? '并排对比' : '内联对比'}</span>
             </button>
+
+            {isGitDiff && (
+              <>
+                <button
+                  type="button"
+                  onClick={() =>
+                    fileHistoryPath === diffReview.path
+                      ? onCloseFileHistory()
+                      : onOpenFileHistory(diffReview.path)
+                  }
+                  className={`inline-flex items-center gap-1 px-2 py-1 rounded border transition-colors ${
+                    fileHistoryPath === diffReview.path
+                      ? 'border-slate-900 dark:border-slate-100 bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-950'
+                      : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <History className="w-3 h-3" />
+                  <span>文件历史</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpenFileFromDiff(diffReview.path)}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                >
+                  <FileCode2 className="w-3 h-3" />
+                  <span>打开文件</span>
+                </button>
+              </>
+            )}
 
             {diffReview.checkpointId && !activeCheckpoint?.rolledBack && (
               <>
@@ -288,7 +373,17 @@ export function MonacoWorkbench({
           </div>
         </div>
 
-        {/* Multi-file tabs within this checkpoint */}
+        {/* Commit subject banner when viewing Git Commit */}
+        {diffReview.commitSubject && (
+          <div className="shrink-0 px-3 py-1.5 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-[11px] text-slate-600 dark:text-slate-300 truncate">
+            <span className="font-semibold text-slate-800 dark:text-slate-100 mr-2">
+              提交说明:
+            </span>
+            <span>{diffReview.commitSubject}</span>
+          </div>
+        )}
+
+        {/* Multi-file tabs within checkpoint */}
         {activeCheckpoint && checkpointFiles.length > 1 && (
           <div className="shrink-0 flex items-center gap-1 px-2 py-1 border-b border-slate-200 dark:border-slate-800 bg-slate-100/60 dark:bg-slate-900/40 overflow-x-auto">
             {checkpointFiles.map((f) => {
@@ -314,23 +409,77 @@ export function MonacoWorkbench({
           </div>
         )}
 
-        <div className="flex-1 min-h-0">
-          <DiffEditor
-            original={diffReview.originalContent}
-            modified={diffReview.modifiedContent}
-            language={detectMonacoLanguage(diffReview.path)}
-            theme={isDark ? 'pi-dark' : 'pi-light'}
-            beforeMount={registerPiThemes}
-            options={{
-              readOnly: true,
-              renderSideBySide: !inlineDiff,
-              minimap: { enabled: false },
-              fontSize: 13,
-              fontFamily: "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace",
-              scrollBeyondLastLine: false,
-              automaticLayout: true,
-            }}
-          />
+        {/* Multi-file tabs within Git Commit / Working Changes */}
+        {isGitDiff && gitFiles.length > 1 && (
+          <div className="shrink-0 flex items-center gap-1 px-2 py-1 border-b border-slate-200 dark:border-slate-800 bg-slate-100/60 dark:bg-slate-900/40 overflow-x-auto">
+            {gitFiles.map((f) => {
+              const selected = f.path === diffReview.path;
+              return (
+                <button
+                  key={f.path}
+                  type="button"
+                  onClick={() => onSelectGitDiffFile(f)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-mono whitespace-nowrap transition-colors ${
+                    selected
+                      ? 'bg-white dark:bg-slate-800 text-slate-950 dark:text-white border border-slate-200 dark:border-slate-700'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  <span>{f.path}</span>
+                  <span className="text-[10px] opacity-70 tabular-nums">
+                    {f.status === 'added'
+                      ? 'A'
+                      : f.status === 'deleted'
+                      ? 'D'
+                      : f.status === 'renamed'
+                      ? 'R'
+                      : f.status === 'untracked'
+                      ? 'U'
+                      : 'M'}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        <div className="flex-1 flex min-h-0">
+          <div className="flex-1 min-w-0 min-h-0">
+            {diffReview.isBinary ? (
+              <div className="h-full flex items-center justify-center text-xs text-slate-500 dark:text-slate-400">
+                二进制文件，暂不支持文本 Diff 对比
+              </div>
+            ) : (
+              <DiffEditor
+                original={diffReview.originalContent}
+                modified={diffReview.modifiedContent}
+                language={detectMonacoLanguage(diffReview.path)}
+                theme={isDark ? 'pi-dark' : 'pi-light'}
+                beforeMount={registerPiThemes}
+                options={{
+                  readOnly: true,
+                  renderSideBySide: !inlineDiff,
+                  minimap: { enabled: false },
+                  fontSize: 13,
+                  fontFamily: "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace",
+                  scrollBeyondLastLine: false,
+                  automaticLayout: true,
+                }}
+              />
+            )}
+          </div>
+
+          {fileHistoryPath && (
+            <FileGitHistoryDrawer
+              filePath={fileHistoryPath}
+              activeCommitHash={diffReview.commitHash}
+              activeDiffMode={diffModeForHistory}
+              onClose={onCloseFileHistory}
+              onOpenWorkingDiff={onOpenWorkingDiff}
+              onOpenCommitDiff={onOpenFileCommitDiff}
+              onOpenFile={onOpenFileFromDiff}
+            />
+          )}
         </div>
       </div>
     );
@@ -463,6 +612,23 @@ export function MonacoWorkbench({
 
               <button
                 type="button"
+                onClick={() =>
+                  fileHistoryPath === activeTab.path
+                    ? onCloseFileHistory()
+                    : onOpenFileHistory(activeTab.path)
+                }
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded border text-[11px] transition-colors ${
+                  fileHistoryPath === activeTab.path
+                    ? 'border-slate-900 dark:border-slate-100 bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-950'
+                    : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                <History className="w-3 h-3" />
+                <span>Git 历史</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => onAttachFile(activeTab.path)}
                 className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] transition-colors"
               >
@@ -495,74 +661,86 @@ export function MonacoWorkbench({
             </div>
           </div>
 
-          <div className="flex-1 min-h-0 relative">
-            {activeTab.loading ? (
-              <div className="h-full flex items-center justify-center text-xs text-slate-500">
-                <Loader2 className="w-4 h-4 animate-spin mr-2" />
-                <span>正在加载文件...</span>
-              </div>
-            ) : (
-              <Editor
-                path={activeTab.path}
-                value={activeTab.content}
-                language={activeTab.language}
-                theme={isDark ? 'pi-dark' : 'pi-light'}
-                beforeMount={registerPiThemes}
-                onMount={(editor, m) => {
-                  editorRef.current = editor;
-                  monacoRef.current = m;
+          <div className="flex-1 flex min-h-0 relative">
+            <div className="flex-1 min-w-0 min-h-0 relative">
+              {activeTab.loading ? (
+                <div className="h-full flex items-center justify-center text-xs text-slate-500">
+                  <Loader2 className="w-4 h-4 animate-spin mr-2" />
+                  <span>正在加载文件...</span>
+                </div>
+              ) : (
+                <Editor
+                  path={activeTab.path}
+                  value={activeTab.content}
+                  language={activeTab.language}
+                  theme={isDark ? 'pi-dark' : 'pi-light'}
+                  beforeMount={registerPiThemes}
+                  onMount={(editor, m) => {
+                    editorRef.current = editor;
+                    monacoRef.current = m;
 
-                  editor.addCommand(m.KeyMod.CtrlCmd | m.KeyCode.KeyS, () => {
-                    const currPath = activeTabPathRef.current;
-                    if (currPath) {
-                      void triggerSave(currPath);
-                    }
-                  });
-
-                  editor.onDidChangeCursorPosition((ev) => {
-                    setCursorPos({ line: ev.position.lineNumber, col: ev.position.column });
-                  });
-
-                  editor.onDidChangeCursorSelection(() => {
-                    const sel = editor.getSelection();
-                    const model = editor.getModel();
-                    if (!sel || !model || sel.isEmpty()) {
-                      setSelectionInfo(null);
-                      return;
-                    }
-                    const selectedText = model.getValueInRange(sel);
-                    if (!selectedText.trim()) {
-                      setSelectionInfo(null);
-                      return;
-                    }
-                    setSelectionInfo({
-                      startLine: sel.startLineNumber,
-                      endLine: sel.endLineNumber,
-                      text: selectedText,
+                    editor.addCommand(m.KeyMod.CtrlCmd | m.KeyCode.KeyS, () => {
+                      const currPath = activeTabPathRef.current;
+                      if (currPath) {
+                        void triggerSave(currPath);
+                      }
                     });
-                  });
 
-                  if (activeTab.revealLine) {
-                    editor.revealLineInCenter(activeTab.revealLine);
-                    editor.setPosition({ lineNumber: activeTab.revealLine, column: 1 });
-                  }
-                }}
-                onChange={(val) => {
-                  onChangeTabContent(activeTab.path, val ?? '');
-                }}
-                options={{
-                  minimap: { enabled: false },
-                  fontSize: 13,
-                  lineHeight: 21,
-                  fontFamily: "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace",
-                  fontLigatures: false,
-                  tabSize: 2,
-                  scrollBeyondLastLine: false,
-                  smoothScrolling: true,
-                  wordWrap: 'off',
-                  automaticLayout: true,
-                  padding: { top: 10, bottom: 16 },
-                }}
+                    editor.onDidChangeCursorPosition((ev) => {
+                      setCursorPos({ line: ev.position.lineNumber, col: ev.position.column });
+                    });
+
+                    editor.onDidChangeCursorSelection(() => {
+                      const sel = editor.getSelection();
+                      const model = editor.getModel();
+                      if (!sel || !model || sel.isEmpty()) {
+                        setSelectionInfo(null);
+                        return;
+                      }
+                      const selectedText = model.getValueInRange(sel);
+                      if (!selectedText.trim()) {
+                        setSelectionInfo(null);
+                        return;
+                      }
+                      setSelectionInfo({
+                        startLine: sel.startLineNumber,
+                        endLine: sel.endLineNumber,
+                        text: selectedText,
+                      });
+                    });
+
+                    if (activeTab.revealLine) {
+                      editor.revealLineInCenter(activeTab.revealLine);
+                      editor.setPosition({ lineNumber: activeTab.revealLine, column: 1 });
+                    }
+                  }}
+                  onChange={(val) => {
+                    onChangeTabContent(activeTab.path, val ?? '');
+                  }}
+                  options={{
+                    minimap: { enabled: false },
+                    fontSize: 13,
+                    lineHeight: 21,
+                    fontFamily: "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace",
+                    fontLigatures: false,
+                    tabSize: 2,
+                    scrollBeyondLastLine: false,
+                    smoothScrolling: true,
+                    wordWrap: 'off',
+                    automaticLayout: true,
+                    padding: { top: 10, bottom: 16 },
+                  }}
+                />
+              )}
+            </div>
+
+            {fileHistoryPath && (
+              <FileGitHistoryDrawer
+                filePath={fileHistoryPath}
+                onClose={onCloseFileHistory}
+                onOpenWorkingDiff={onOpenWorkingDiff}
+                onOpenCommitDiff={onOpenFileCommitDiff}
+                onOpenFile={onOpenFileFromDiff}
               />
             )}
           </div>

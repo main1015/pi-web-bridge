@@ -28,6 +28,12 @@ import {
   subscribeShellRun,
 } from './server/shellRunner.ts';
 import { listCheckpoints, rollbackCheckpoint } from './server/checkpoints.ts';
+import {
+  getGitCommitDetail,
+  getGitDiffContent,
+  getGitStatus,
+  listGitCommits,
+} from './server/git.ts';
 import { rebuildWorkspaceKnowledgeIndex } from './server/codeIndex.ts';
 import {
   clearKnowledgeStore,
@@ -523,6 +529,70 @@ app.post('/api/checkpoints/rollback', (req, res) => {
     res.json({ ...result, tree, files });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : '回滚失败' });
+  }
+});
+
+// --- Git History & Diff APIs ---
+app.get('/api/git/status', async (_req, res) => {
+  try {
+    const status = await getGitStatus();
+    res.json(status);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : '读取 Git 状态失败' });
+  }
+});
+
+app.get('/api/git/commits', async (req, res) => {
+  try {
+    const limit = typeof req.query.limit === 'string' ? Number.parseInt(req.query.limit, 10) : 35;
+    const skip = typeof req.query.skip === 'string' ? Number.parseInt(req.query.skip, 10) : 0;
+    const filePath = typeof req.query.path === 'string' ? req.query.path : undefined;
+    const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+    const data = await listGitCommits({ limit, skip, filePath, search });
+    res.json(data);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : '读取 Git 提交历史失败' });
+  }
+});
+
+app.get('/api/git/commit/:hash', async (req, res) => {
+  try {
+    const commit = await getGitCommitDetail(req.params.hash);
+    res.json({ commit });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : '读取提交详情失败' });
+  }
+});
+
+app.get('/api/git/diff', async (req, res) => {
+  try {
+    const rawMode = String(req.query.mode ?? 'working');
+    const mode =
+      rawMode === 'commit' || rawMode === 'commit-vs-working' ? rawMode : 'working';
+    const filePath = String(req.query.path ?? '').trim();
+    const oldPath = typeof req.query.oldPath === 'string' ? req.query.oldPath.trim() : undefined;
+    const hash = typeof req.query.hash === 'string' ? req.query.hash.trim() : undefined;
+    const staged = req.query.staged === '1';
+
+    if (!filePath) {
+      res.status(400).json({ error: 'path is required' });
+      return;
+    }
+    if ((mode === 'commit' || mode === 'commit-vs-working') && !hash) {
+      res.status(400).json({ error: 'hash is required for commit diff' });
+      return;
+    }
+
+    const diff = await getGitDiffContent({
+      mode,
+      path: filePath,
+      oldPath,
+      hash,
+      staged,
+    });
+    res.json(diff);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : '读取 Git Diff 失败' });
   }
 });
 
